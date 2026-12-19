@@ -277,6 +277,47 @@ final class SpeechServiceTests: XCTestCase {
     }
 }
 
+// MARK: - Whisper silence handling (energy gate + hallucination filter)
+
+@MainActor
+final class WhisperSilenceHandlingTests: XCTestCase {
+
+    func testNonSpeechMarkersDetected() {
+        for text in ["[BLANK_AUDIO]", "[INAUDIBLE]", "[Silence]", "(silence)", "[noise]", "[blank audio]", " [BLANK_AUDIO] "] {
+            XCTAssertTrue(WhisperKitSpeechListener.isNonSpeechMarker(text), text)
+        }
+    }
+
+    func testRealInstructionsAreNotMarkers() {
+        for text in ["Open Mail and write to Sam", "[BLANK_AUDIO] open settings", "play [music] please", "good morning", "", "[Unknown word]"] {
+            XCTAssertFalse(WhisperKitSpeechListener.isNonSpeechMarker(text), text)
+        }
+    }
+
+    func testRMSOfSilenceAndTone() {
+        XCTAssertEqual(WhisperKitSpeechListener.rms(of: ArraySlice(Array(repeating: Float(0), count: 100))), 0, accuracy: 0.0001)
+        XCTAssertEqual(WhisperKitSpeechListener.rms(of: ArraySlice([])), 0, accuracy: 0.0001)
+        let tone = (0..<16000).map { $0 % 2 == 0 ? Float(0.1) : Float(-0.1) }
+        XCTAssertEqual(WhisperKitSpeechListener.rms(of: ArraySlice(tone)), 0.1, accuracy: 0.001)
+        // The gate the tick uses: silence below, voiced tone above.
+        XCTAssertLessThan(WhisperKitSpeechListener.rms(of: ArraySlice(Array(repeating: Float(0.001), count: 8000))), 0.008)
+        XCTAssertGreaterThanOrEqual(WhisperKitSpeechListener.rms(of: ArraySlice(tone)), 0.008)
+    }
+
+    func testDiscardSilenceSamplesClearsBufferAndCounts() {
+        let state = AudioBufferState()
+        state.appendSamples(Array(repeating: 0.001, count: 40000), rms: 0.001, speechRMS: 0.02)
+        let accumulator = UtteranceAccumulator(bufferState: state)
+        accumulator.lastTranscribedSampleCount = 40000
+
+        accumulator.discardSilenceSamples()
+
+        XCTAssertEqual(state.snapshot().count, 0)
+        XCTAssertEqual(accumulator.lastTranscribedSampleCount, 0)
+        XCTAssertTrue(accumulator.partial.isEmpty)
+    }
+}
+
 // MARK: - Integration: real local model (opt-in)
 
 /// Loads the actual GhostPepper WhisperKit model and transcribes generated speech.

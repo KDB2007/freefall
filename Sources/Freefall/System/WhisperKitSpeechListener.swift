@@ -42,6 +42,9 @@ final class WhisperKitSpeechListener: SpeechListening {
         static let minNewAudioSeconds: Float = 0.5
         /// RMS above which a tap chunk counts as speech (keeps the silence timer fed).
         static let speechRMS: Float = 0.02
+        /// Minimum RMS in newly arrived audio before Whisper is invoked at all. Below this
+        /// the segment is room silence Whisper would only hallucinate "[BLANK_AUDIO]" from.
+        static let transcribeRMS: Float = 0.008
     }
 
     init(settings: AppSettings) {
@@ -125,27 +128,58 @@ final class WhisperKitSpeechListener: SpeechListening {
     private func tick(generation gen: Int) async {
         onLevel?(bufferState.level)
 
-        // Re-transcribe when enough new speech arrived since the last pass.
+        // Re-transcribe when enough new *speech* arrived since the last pass. The energy
+        // gate matters: Whisper hallucinates "[BLANK_AUDIO]"/"[INAUDIBLE]" on silence, and
+        // committing those as utterances spams the agent with junk tasks while the mic is hot.
         let snapshot = accumulator.snapshot()
+        let newStart = min(accumulator.lastTranscribedSampleCount, snapshot.count)
+        let newRMS = Self.rms(of: snapshot[newStart...])
         if !transcribing, snapshot.count >= Int(WhisperKit.sampleRate) / 2,
-           snapshot.count - accumulator.lastTranscribedSampleCount >= Int(Tuning.minNewAudioSeconds * Float(WhisperKit.sampleRate)) {
+           snapshot.count - accumulator.lastTranscribedSampleCount >= Int(Tuning.minNewAudioSeconds * Float(WhisperKit.sampleRate)),
+           newRMS >= Tuning.transcribeRMS {
             transcribing = true
             accumulator.lastTranscribedSampleCount = snapshot.count
             let text = (try? await transcribeSamples(snapshot)) ?? ""
             transcribing = false
             guard generation == gen, isListening else { return }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty {
+            if !trimmed.isEmpty, !Self.isNonSpeechMarker(trimmed) {
                 accumulator.setPartial(trimmed)
                 onPartial?(trimmed)
             }
+        } else if newRMS < Tuning.transcribeRMS, accumulator.partial.isEmpty,
+                  snapshot.count > 2 * WhisperKit.sampleRate {
+            // Idle silence with more than ~2s buffered: drop it so a hot mic left on
+            // doesn't accumulate audio (and re-transcribe the same silence forever).
+            accumulator.discardSilenceSamples()
         }
 
         // Commit after the configured pause once speech actually stops.
         let pause = max(0.25, settings.voiceCommitPause)
-        if let committed = accumulator.commitIfSilent(now: bufferState.now, lastSpeechAt: bufferState.lastSpeechAt, pause: pause) {
+        if let committed = accumulator.commitIfSilent(now: bufferState.now, lastSpeechAt: bufferState.lastSpeechAt, pause: pause),
+           !Self.isNonSpeechMarker(committed) {
             onUtterance?(committed)
         }
+    }
+
+    /// RMS energy of already-converted 16 kHz float samples (0 for an empty slice).
+    nonisolated static func rms(of samples: ArraySlice<Float>) -> Float {
+        guard !samples.isEmpty else { return 0 }
+        let sum = samples.reduce(Float(0)) { $0 + $1 * $1 }
+        return (sum / Float(samples.count)).squareRoot()
+    }
+
+    /// Whisper's non-speech outputs on silence/noise ("[BLANK_AUDIO]", "[INAUDIBLE]", …).
+    /// True only when the whole transcript is bracketed marker words — real instructions
+    /// that merely contain brackets are unaffected.
+    nonisolated static func isNonSpeechMarker(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard trimmed.hasPrefix("[") || trimmed.hasPrefix("("),
+              trimmed.hasSuffix("]") || trimmed.hasSuffix(")") else { return false }
+        let inner = trimmed.dropFirst().dropLast()
+        let markerWords: Set<String> = ["blank", "audio", "inaudible", "silence", "silent", "noise", "music", "applause", "environment", "ambient", "sounds", "sound"]
+        let words = inner.lowercased().split(whereSeparator: { !$0.isLetter })
+        return !words.isEmpty && words.allSatisfy { markerWords.contains(String($0)) }
     }
 
     /// Transcribes 16 kHz mono float samples. Loads the model on first use.
@@ -412,6 +446,13 @@ final class UtteranceAccumulator {
 
     func setPartial(_ text: String) {
         partial = text
+    }
+
+    /// Drops buffered audio with no partial transcript (idle silence while the mic is hot).
+    func discardSilenceSamples() {
+        partial = ""
+        lastTranscribedSampleCount = 0
+        bufferState.reset()
     }
 
     /// If speech has been silent for `pause`, commits the partial and drops the samples it
