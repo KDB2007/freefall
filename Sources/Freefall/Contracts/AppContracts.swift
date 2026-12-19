@@ -103,6 +103,8 @@ protocol OverlayPresenting: AnyObject {
     /// Animate the agent's cursor badge to a point (it follows the real pointer the executor moves).
     func moveAgentCursor(to point: CGPoint, duration: TimeInterval)
     func showClickRipple(at point: CGPoint)
+    /// A ring pulse on a click target just before the click lands (the agent is aiming here).
+    func showTargetHalo(at point: CGPoint)
     func hideAgentCursor()
     /// A subtle screen-edge glow while the agent is working.
     func setWorking(_ working: Bool)

@@ -7,6 +7,10 @@ let package = Package(
     products: [
         .executable(name: "Freefall", targets: ["Freefall"]),
     ],
+    dependencies: [
+        // Local speech-to-text (Core ML Whisper models on disk). The Apple recognizer stays as a fallback.
+        .package(url: "https://github.com/argmaxinc/WhisperKit", from: "1.2.0"),
+    ],
     targets: [
         // Pure logic: action language, Claude stream protocol, prompt, agent loop. No AppKit.
         .target(
@@ -16,7 +20,7 @@ let package = Package(
         // The macOS app: perception (AX + ScreenCaptureKit), actuation (CGEvent), overlay, panel, voice.
         .executableTarget(
             name: "Freefall",
-            dependencies: ["FreefallCore"],
+            dependencies: ["FreefallCore", .product(name: "WhisperKit", package: "WhisperKit")],
             path: "Sources/Freefall",
             linkerSettings: [
                 .linkedFramework("AppKit"),

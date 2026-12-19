@@ -195,7 +195,22 @@ final class AppSettings: ObservableObject {
     @Published var voiceLocale: String { didSet { defaults.set(voiceLocale, forKey: Keys.voiceLocale) } }
     /// Seconds of silence after which spoken words are sent as an instruction.
     @Published var voiceCommitPause: Double { didSet { defaults.set(voiceCommitPause, forKey: Keys.voicePause) } }
+    /// Speech-to-text engine: "auto" (WhisperKit if local model loads, else Apple), "apple", "whisperkit".
+    @Published var speechEngine: String { didSet { defaults.set(speechEngine, forKey: Keys.speechEngine) } }
     @Published var speakReplies: Bool { didSet { defaults.set(speakReplies, forKey: Keys.speak) } }
+    /// Keep the microphone open between tasks so follow-ups are spoken, not re-summoned.
+    @Published var conversationMode: Bool { didSet { defaults.set(conversationMode, forKey: Keys.conversationMode) } }
+    /// Play subtle ticks while the agent acts and a chime when a task finishes.
+    @Published var soundCues: Bool { didSet { defaults.set(soundCues, forKey: Keys.soundCues) } }
+    /// Route tasks by evidence: fast model for routine work, escalate after failures.
+    @Published var modelRoutingEnabled: Bool { didSet { defaults.set(modelRoutingEnabled, forKey: Keys.modelRouting) } }
+    /// Model id used for the fast routing tier (e.g. "opencode/deepseek-v4.1-flash-free").
+    @Published var routingFastModel: String { didSet { defaults.set(routingFastModel, forKey: Keys.routingFastModel) } }
+    /// Per-task model override from routing (not persisted). Nil = the user's selected model.
+    /// Set before a task starts, cleared when it finishes; never changed mid-task.
+    var routedModelOverride: String?
+    /// Per-app confirmation policy by bundle id, raw values ("never"); missing = ask.
+    @Published var confirmationPolicyRaw: [String: String] { didSet { defaults.set(confirmationPolicyRaw, forKey: Keys.confirmationPolicy) } }
     @Published var hotKey: HotKeyPreset { didSet { defaults.set(hotKey.rawValue, forKey: Keys.hotKey) } }
     /// Keep drawings on screen after a task finishes (until `clear` or a new task).
     @Published var keepAnnotations: Bool { didSet { defaults.set(keepAnnotations, forKey: Keys.keepAnnotations) } }
@@ -223,7 +238,13 @@ final class AppSettings: ObservableObject {
         voiceLocale = defaults.string(forKey: Keys.voiceLocale) ?? ""
         let pause = defaults.double(forKey: Keys.voicePause)
         voiceCommitPause = pause > 0 ? pause : 0.7
+        speechEngine = defaults.string(forKey: Keys.speechEngine) ?? "auto"
         speakReplies = defaults.bool(forKey: Keys.speak)
+        conversationMode = defaults.bool(forKey: Keys.conversationMode)
+        soundCues = defaults.bool(forKey: Keys.soundCues)
+        modelRoutingEnabled = defaults.bool(forKey: Keys.modelRouting)
+        routingFastModel = defaults.string(forKey: Keys.routingFastModel) ?? "opencode/deepseek-v4.1-flash-free"
+        confirmationPolicyRaw = defaults.dictionary(forKey: Keys.confirmationPolicy) as? [String: String] ?? [:]
         hotKey = HotKeyPreset(rawValue: defaults.string(forKey: Keys.hotKey) ?? "") ?? .controlOptionSpace
         keepAnnotations = defaults.object(forKey: Keys.keepAnnotations) as? Bool ?? true
         pauseOnUserInput = defaults.object(forKey: Keys.pauseOnInput) as? Bool ?? true
@@ -234,11 +255,41 @@ final class AppSettings: ObservableObject {
     /// The API provider of the selected model, or nil when Claude Code runs it.
     var apiPreset: ModelPreset? { ModelChoice.apiPreset(for: model) }
 
+    /// The model the next task will actually run: the routing override when one is set
+    /// for this task, otherwise the user's selected model.
+    var effectiveModelID: String { routedModelOverride ?? model }
+
+    /// The API provider of the effective model (routing may cross providers, e.g. Claude
+    /// Code → OpenCode for the fast tier). Session/backend selection uses this, never the
+    /// persisted selection, so a routed task launches on the right backend.
+    var effectiveAPIPreset: ModelPreset? { ModelChoice.apiPreset(for: effectiveModelID) }
+
     /// The snapshot the agent loop reads at the start of every turn.
     var agentSettings: AgentSettings {
-        AgentSettings(model: model, effort: effort, maxStepsPerTask: maxStepsPerTask,
+        AgentSettings(model: effectiveModelID, effort: effort, maxStepsPerTask: maxStepsPerTask,
                       screenshotPolicy: screenshotPolicy, customInstructions: customInstructions,
-                      claudePath: claudePath, instantCommands: instantCommands)
+                      claudePath: claudePath, instantCommands: instantCommands,
+                      confirmationPolicy: confirmationPolicy, conversationMode: conversationMode,
+                      speechEngine: speechEngine)
+    }
+
+    /// The per-app confirmation policy as the agent loop reads it.
+    var confirmationPolicy: [String: ConfirmationPolicy] {
+        confirmationPolicyRaw.compactMapValues { ConfirmationPolicy(rawValue: $0) }
+    }
+
+    /// The policy for one app (ask unless set to never).
+    func confirmationPolicy(for bundleID: String) -> ConfirmationPolicy {
+        confirmationPolicy[bundleID] ?? .ask
+    }
+
+    /// Sets one app's policy; ask (or nil) removes the entry, restoring the default.
+    func setConfirmationPolicy(_ policy: ConfirmationPolicy?, for bundleID: String) {
+        if policy == nil || policy == .ask {
+            confirmationPolicyRaw.removeValue(forKey: bundleID)
+        } else {
+            confirmationPolicyRaw[bundleID] = policy?.rawValue ?? ConfirmationPolicy.never.rawValue
+        }
     }
 
     // MARK: Providers
@@ -385,7 +436,13 @@ final class AppSettings: ObservableObject {
         static let claudePath = "claudePath"
         static let voiceLocale = "voiceLocale"
         static let voicePause = "voiceCommitPause"
+        static let speechEngine = "speechEngine"
+        static let soundCues = "soundCues"
+        static let modelRouting = "modelRoutingEnabled"
+        static let routingFastModel = "routingFastModel"
         static let speak = "speakReplies"
+        static let conversationMode = "conversationMode"
+        static let confirmationPolicy = "confirmationPolicy"
         static let hotKey = "hotKey"
         static let keepAnnotations = "keepAnnotations"
         static let pauseOnInput = "pauseOnUserInput"

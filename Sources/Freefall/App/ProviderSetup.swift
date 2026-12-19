@@ -17,10 +17,12 @@ extension AppSettings {
         return providerSetupProblem(preset, model: ModelChoice.apiModel(for: model), hasKey: keys.hasKey(for: preset.id))
     }
 
-    /// The selected model's configuration with its key, or nil for Claude Code models.
+    /// The effective model's configuration with its key, or nil for Claude Code models.
+    /// Uses the routing override when set, so a routed task builds the config for the
+    /// model it will actually run (which may be on another provider than the selection).
     func selectedAPIConfig(keys: APIKeyStore) -> HTTPModelConfig? {
-        guard let preset = apiPreset else { return nil }
-        return apiModelConfig(for: model, apiKey: keys.key(for: preset.id))
+        guard let preset = effectiveAPIPreset else { return nil }
+        return apiModelConfig(for: effectiveModelID, apiKey: keys.key(for: preset.id))
     }
 
     /// The command bar's model menu: Claude Code's models, then one section per API provider that is
