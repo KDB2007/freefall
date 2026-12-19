@@ -169,17 +169,18 @@ final class WhisperKitSpeechListener: SpeechListening {
         return (sum / Float(samples.count)).squareRoot()
     }
 
-    /// Whisper's non-speech outputs on silence/noise ("[BLANK_AUDIO]", "[INAUDIBLE]", …).
-    /// True only when the whole transcript is bracketed marker words — real instructions
-    /// that merely contain brackets are unaffected.
+    /// Whisper's non-speech outputs on silence/noise ("[BLANK_AUDIO]", "(coughing)", "[INAUDIBLE]", …).
+    /// True when the whole transcript is bracketed or parenthesized — any entirely-bracketed
+    /// or entirely-parenthesized transcript is treated as non-speech; real instructions
+    /// that merely contain brackets/parens are unaffected.
     nonisolated static func isNonSpeechMarker(_ text: String) -> Bool {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard trimmed.hasPrefix("[") || trimmed.hasPrefix("("),
-              trimmed.hasSuffix("]") || trimmed.hasSuffix(")") else { return false }
+        guard (trimmed.hasPrefix("[") && trimmed.hasSuffix("]")) ||
+              (trimmed.hasPrefix("(") && trimmed.hasSuffix(")")) else { return false }
         let inner = trimmed.dropFirst().dropLast()
-        let markerWords: Set<String> = ["blank", "audio", "inaudible", "silence", "silent", "noise", "music", "applause", "environment", "ambient", "sounds", "sound"]
+        // Must contain at least one letter and no top-level words outside the brackets/parens
         let words = inner.lowercased().split(whereSeparator: { !$0.isLetter })
-        return !words.isEmpty && words.allSatisfy { markerWords.contains(String($0)) }
+        return !words.isEmpty
     }
 
     /// Transcribes 16 kHz mono float samples. Loads the model on first use.

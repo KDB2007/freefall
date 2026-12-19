@@ -283,13 +283,13 @@ final class SpeechServiceTests: XCTestCase {
 final class WhisperSilenceHandlingTests: XCTestCase {
 
     func testNonSpeechMarkersDetected() {
-        for text in ["[BLANK_AUDIO]", "[INAUDIBLE]", "[Silence]", "(silence)", "[noise]", "[blank audio]", " [BLANK_AUDIO] "] {
+        for text in ["[BLANK_AUDIO]", "[INAUDIBLE]", "[Silence]", "(silence)", "[noise]", "[blank audio]", " [BLANK_AUDIO] ", "(coughing)", "(keyboard clacking)", "[music]", "[background noise]"] {
             XCTAssertTrue(WhisperKitSpeechListener.isNonSpeechMarker(text), text)
         }
     }
 
     func testRealInstructionsAreNotMarkers() {
-        for text in ["Open Mail and write to Sam", "[BLANK_AUDIO] open settings", "play [music] please", "good morning", "", "[Unknown word]"] {
+        for text in ["Open Mail and write to Sam", "[BLANK_AUDIO] open settings", "play [music] please", "good morning", "", "[Unknown word] extra", "say (hello) there"] {
             XCTAssertFalse(WhisperKitSpeechListener.isNonSpeechMarker(text), text)
         }
     }

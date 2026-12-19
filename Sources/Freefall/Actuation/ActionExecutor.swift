@@ -436,7 +436,12 @@ final class ActionExecutor: ActionExecuting {
 
         case .confirm(let message):
             announce(action, action.shortDescription)
-            try await askUser(message, generation: gen)
+            let frontmost = NSWorkspace.shared.frontmostApplication?.localizedName ?? "unknown"
+            let question = message
+            let approved = await delegate?.executorNeedsConfirmation(message) ?? false
+            ActivityLog.append("confirm: question=\"\(question)\" frontmost=\(frontmost) decision=\(approved ? "approved" : "declined")")
+            guard gen == generation, !Task.isCancelled else { throw CancellationError() }
+            guard approved else { throw ExecutorError.declined(message) }
             confirmApprovedAt = ProcessInfo.processInfo.systemUptime
             confirmCoversPassword = PasswordCheck.confirmCovers(message)
             approvedConfirmText = message
