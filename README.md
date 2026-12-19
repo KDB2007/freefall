@@ -20,7 +20,33 @@ Freefall was inspired by OpenAI's Skydive and covers the same ground: voice or t
 - [Project layout](#project-layout)
 - [Development](#development)
 - [Contributing](#contributing)
+- [About this fork](#about-this-fork)
 - [License](#license)
+
+## About this fork
+
+This repository is a fork by [KDB2007](https://github.com/KDB2007) of **[kendrekaran/freefall](https://github.com/kendrekaran/freefall)** (now [kendrekaran/glide](https://github.com/kendrekaran/glide)), originally created by its upstream author and released under the MIT License, which this fork retains (see [License](#license)). All credit for the original app — the menu-bar agent, command bar, action language, on-screen drawings, instant commands and provider backends — belongs to the upstream project. This fork builds on that foundation with the changes below.
+
+### Fixes
+
+- **OpenCode backend ported to the v2 server API.** Freefall only spoke OpenCode 1.x; current OpenCode v2 rejects those routes, so OpenCode models never answered. Launch (version probe, config-file agent), sessions, prompts, model switching, interrupts and permission replies now use `/api`, with a dedicated v2 event reader. A failed backend start also surfaces as a visible error instead of an infinite "thinking…" hang.
+- **Focus is verified before typing.** After a coordinate click into a text field, typing now checks which field actually has focus and refuses (telling the model to retry) if focus is elsewhere — fixing text landing in the wrong box.
+- **Permission descriptions and stable signing.** The app declares why it needs Accessibility and Screen Recording, and `scripts/build_app.sh` supports `CODESIGN_IDENTITY` with an ad-hoc fallback, so permissions stop resetting on every rebuild when a stable certificate is used.
+
+### Features
+
+- **Settings → Health**: permission and model readiness at a glance, plus a safe smoke test (look → ask → answer) that clicks and types nothing.
+- **Activity log** (`activity.log` in Freefall's Application Support): every task, step, reply, error, routing decision and prefetch outcome — plus per-turn timing (`turn: firstToken=… firstAction=… turn=…`) so latency is measurable.
+- **Learned per-app playbooks**: after a task *successfully* completes in an app, what worked (and failed) there is remembered and shown to the model next time in that app. Failed or stopped tasks teach nothing, typed text is never stored, and your handwritten app notes still take priority.
+- **Per-app confirmations**: mark trusted apps "Never ask" in Settings and Freefall stops prompting there — password steps, destructive shortcuts and model-requested confirms still always ask.
+- **Pointer awareness and cursor language**: each observation tells the model what you are hovering (`pointer: over #42 button "Send"`), so "click that" works; a halo pulses on the click target just before the click and the cursor leaves a fading trail. The mouse-takeover threshold was raised (6pt → 40pt of fast movement) so pointing at something no longer pauses the agent — clicks, drags, scrolls and typing still take over instantly.
+- **Conversation mode** (Settings → Voice, opt-in): the microphone stays open between tasks for a renewing 120-second window, so follow-ups are spoken instead of re-summoned. Spoken replies cut off the moment you talk (barge-in, with an echo guard), and a short spoken "stop / cancel / never mind" aborts the task instead of steering it.
+- **Speculative observation during speech**: the screen look starts on your first words and is reused only when provably equivalent (fresh, same app, idle, no screenshot required); it never runs while secure keyboard entry is on.
+- **Local speech-to-text (WhisperKit)**: Settings → Voice → Speech engine offers Auto / Apple / Local. Local runs WhisperKit Core ML models entirely on-device — including a model already downloaded by the GhostPepper app, referenced in place — and needs only the Microphone permission. Auto falls back to Apple recognition if the local model is missing or fails to load.
+- **Model routing by evidence** (Settings → AI provider, opt-in): routine tasks start on a fast model (free OpenCode by default); a failed or step-limited task escalates the next one (Haiku → Sonnet → Opus). Decisions are made between tasks only and logged.
+- **Narration and sound cues**: the model narrates intent ("Opening Settings to find the dark-mode toggle") rather than actions, and optional tick/chime sounds mark steps and completion.
+
+Nothing from the original app was removed; every change above is additive or a bug fix, and the full test suite passes.
 
 ## Using it
 
@@ -35,7 +61,7 @@ While it works:
 
 - **Steer.** Type or say a new instruction at any time. It goes to the model right away, the model follows the newest instruction, and it shows in the bar's conversation.
 - **Stop.** Click the red Stop button in the command bar, press Escape twice, or choose Stop Task from the menu-bar icon.
-- **Take over.** Move the mouse, click or type in another app and Freefall pauses. Leave the mouse alone for a moment and it carries on. (You can turn this off in Settings.)
+- **Take over.** Move the mouse deliberately (about 40 points), or click, scroll or type in another app and Freefall pauses. Leave the mouse alone for a moment and it carries on. (You can turn this off in Settings.)
 - **Confirm.** Before anything that is hard to undo or that other people will see, such as sending a message, posting, submitting a form, buying something or deleting files, Freefall stops and asks you to approve the exact step.
 - **Ask "show me".** Questions like "where do I turn on dark mode?" get a short answer and a drawing on screen (a circle, an arrow, a box or a note) instead of clicks. Rest the pointer on a drawing and an X appears to remove it.
 
@@ -89,7 +115,23 @@ scripts/run.sh                  # build, quit any running Freefall, then open th
 scripts/build_app.sh --install  # also copy the app to ~/Applications
 ```
 
-The build script signs the app with the identity in `CODESIGN_IDENTITY` if you set it, otherwise with the first valid "Apple Development" or "Developer ID Application" certificate in your keychain. If it finds neither, it signs ad hoc and prints a warning: macOS ties privacy permissions to the code signature, so an ad hoc build asks for its permissions again after every rebuild. A free Apple Development certificate (Xcode > Settings > Accounts) avoids that.
+**Stable signing (keeps permissions across rebuilds).** macOS ties Accessibility and Screen Recording permissions to the app's code signature. By default the build signs ad hoc, so every rebuild looks like a new app and asks for those permissions again. To keep them, use a free Apple Development certificate:
+
+1. In Xcode, open **Settings > Accounts**, add your Apple ID, select your team, and click **Manage Certificates > + > Apple Development**.
+2. List the identity:
+
+   ```sh
+   security find-identity -v -p codesigning
+   ```
+
+   It prints lines like `1) 0123…ABCD "Apple Development: Your Name (TEAMID)"`.
+3. Build with that identity:
+
+   ```sh
+   CODESIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/build_app.sh
+   ```
+
+The script prints whether it signed with a stable identity or ad hoc. If `CODESIGN_IDENTITY` is unset it uses the first valid "Apple Development" or "Developer ID Application" certificate in your keychain. If no certificate is found, or the named identity is invalid, it warns and signs ad hoc instead of failing. To pin the identity across every build, `export CODESIGN_IDENTITY=...` in your shell profile. Changing the certificate or the bundle ID (`app.freefall.mac`) changes the signature macOS tracks and will prompt for permissions once more.
 
 Freefall has no Dock icon. It lives in the menu bar; use the shortcut or the menu-bar icon to open it.
 
@@ -198,11 +240,14 @@ Drawings accept a color name or hex value at the end: `circle #4 "here" red`.
 - **Claude Code CLI > CLI path** (shown while Claude Code is the selected provider): leave empty to detect it automatically. Freefall looks in `~/.local/bin`, `~/.claude/local`, `/opt/homebrew/bin`, `/usr/local/bin` and your `PATH`.
 - **Voice**: recognition language (empty means the system language) and the pause length that sends your words (0.7 s by default).
 - **Speak replies**: read the model's messages aloud.
+- **Keep listening between tasks** (conversation mode): the microphone stays open for up to two minutes after a task ends, so a follow-up can be spoken without the shortcut. The microphone opens after a spoken reply finishes.
+- **Confirmations by app**: mark an app as **Never ask** to skip Freefall's own prompts there. Password steps, destructive shortcuts and confirms written by the model still ask.
 - **Shortcut**: ⌃⌥Space, ⌃Space, ⌥Space or ⇧⌘Space.
 - **Keep drawings**: leave drawings on screen after a task ends, until the next task or `clear`.
 - **Pause when I use the mouse or keyboard**: on by default.
 - **Run simple requests instantly**: "open Safari", "go to github.com", "new tab", "undo", "scroll down", "page down" and similar requests run at once, without asking the model; "again" or "more" shortly after an instant scroll repeats it. Shortcuts that mean different things in different apps only run instantly where they mean what you asked: "reload", "go back" and "go forward" in browsers, tab shortcuts in browsers, Finder and the terminals. Anything else, anything longer, or an `open` that fails, goes to the model as usual. On by default.
-- **App notes**: short tips about common apps (⌘L in browsers, ⇧⌘G in Finder, Return sends in Slack) are added to what the model sees. Add your own, or hide a built-in one with an empty string, in `~/Library/Application Support/Freefall/AppNotes.json`, keyed by bundle id: `{"com.apple.Safari": "I keep work tabs pinned on the left"}`. Read at launch.
+- **App notes**: short tips about common apps (⌘L in browsers, ⇧⌘G in Finder, Return sends in Slack) are added to what the model sees. Add your own, or hide a built-in one with an empty string, in `~/Library/Application Support/Freefall/AppNotes.json`, keyed by bundle id: `{"com.apple.Safari": "I keep work tabs pinned on the left"}`. Read at launch. Freefall also keeps learned per-app notes from past steps in `Playbook.json` next to it (typed text and raw coordinate clicks are not stored).
+- **Health**: shows granted permissions and whether the model is ready. **Run smoke test** does one observe and one model turn without clicking or typing. **Open activity log** opens the local log file.
 
 ## Privacy
 
@@ -213,7 +258,8 @@ Freefall has no server. What it sends, and where, depends only on the provider y
 - your instructions, typed or transcribed;
 - the element list of the frontmost app: control names, roles, positions and the values of text fields. Password fields are never read, so their contents are never sent;
 - a screenshot of the display, when one is used (see the Screenshots setting). Models marked text-only don't get screenshots unless you set Image input to On for that provider;
-- the names of running apps.
+- the names of running apps;
+- learned notes from past steps in the frontmost app (from `Playbook.json`; typed text and raw clicks are never stored).
 
 **Where it goes:**
 
@@ -229,7 +275,7 @@ Freefall has no server. What it sends, and where, depends only on the provider y
 
 **API keys** are stored in the macOS login Keychain (service `app.freefall.mac`, one item per provider), are never synced to iCloud, and are never logged or written to disk by Freefall. A key is sent only in requests to its own provider: the preset's fixed host, or, for custom and local providers, the base URL saved in Settings (so changing that URL sends the saved key to the new server). The debug modes' `--base-url` flag is the exception: it sends that provider's key (from the Keychain or the environment) to the URL you pass, so only use it with servers you trust.
 
-**On disk** Freefall stores its settings in UserDefaults and keys in the Keychain. It keeps no transcripts and no screenshots. Usage counts toward your Claude plan or your provider's bill.
+**On disk** Freefall stores its settings in UserDefaults and keys in the Keychain. It keeps no screenshots and no chat transcripts. It does keep a local activity log in `~/Library/Application Support/Freefall/activity.log` with task instructions, step notes, replies and errors, capped at 1 MB (the older file is kept as `activity.log.1`). It also keeps `Playbook.json` with learned per-app steps, without typed text or raw coordinates. Both files stay on this Mac and are never sent anywhere except as described above. You can delete them at any time. Usage counts toward your Claude plan or your provider's bill.
 
 ## Security model
 

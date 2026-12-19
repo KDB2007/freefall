@@ -21,7 +21,13 @@ To run the app itself:
 scripts/run.sh          # build, sign, quit any running copy, open build/Freefall.app
 ```
 
-Sign the app with a development certificate (set `CODESIGN_IDENTITY`, or create a free Apple Development certificate in Xcode > Settings > Accounts). An ad hoc signature works, but macOS then asks for Accessibility and Screen Recording again after every rebuild.
+Sign the app with a development certificate so macOS keeps Accessibility and Screen Recording permissions across rebuilds. In Xcode, open Settings > Accounts, add your Apple ID, and click Manage Certificates > + > Apple Development. Then list identities with `security find-identity -v -p codesigning` and build with:
+
+```sh
+CODESIGN_IDENTITY="Apple Development: Your Name (TEAMID)" scripts/run.sh
+```
+
+An ad hoc signature (the fallback when no certificate is set or found) still builds and runs, but macOS asks for those permissions again after every rebuild.
 
 ## Where things live
 

@@ -28,8 +28,22 @@ All notable changes to Freefall are listed here. The format follows [Keep a Chan
 - "page up", "page down", and "again" or "more" after an instant scroll, as instant commands.
 - `--panel-snapshot` renders every command bar state in light and dark appearance. A new `FreefallUITests` test target covers the bar's logic.
 
+- Learned per-app playbook: successful and failed steps are recorded in `Playbook.json` and shown to the model in later tasks in that app. Typed text and raw coordinate clicks are never stored. A task stopped at the step limit keeps its outcomes for "keep going".
+- Per-app confirmation policy in Settings: **Never ask** skips Freefall's own prompts in trusted apps, and an `open` in a batch switches the policy to the opened app. Password prompts, guarded shortcuts and model-written confirms still ask.
+- Voice: spoken abort/steer classification. A short phrase such as "stop" aborts; a request such as "stop the music" or "stop the music and open Mail" steers instead.
+- Conversation mode: the microphone stays open after a task ends, and waits for a spoken reply to finish before listening.
+- Local speech-to-text engine (WhisperKit) in Settings → Voice: on-device Core ML Whisper models, including a model already downloaded by the GhostPepper app referenced in place. Needs only the Microphone permission, with automatic fallback to Apple recognition when the local model is missing or fails to load.
+- Model routing by evidence (opt-in, Settings → AI provider): routine tasks start on a fast model, a failed or step-limited task escalates the next one; decisions between tasks only, logged to the activity log.
+- Optional action sounds (tick while acting, chime when done) and intent narration in model replies.
+- Speculative screen observation while the user speaks, with a short backoff while secure keyboard entry is on, plus barge-in and echo guards for replies.
+- Activity log in `~/Library/Application Support/Freefall/activity.log`, capped at 1 MB with one older file, and a Settings Health section with a safe smoke test.
+- Point-click focus check: keys are refused when a bare point click focused a different text field.
+- OpenCode 2.x support next to 1.x (HttpApi under `/api`, file-based agent config, no `--pure` flag). Helper sessions (smoke test, connection test, debug modes) no longer touch the app's shared `server.pid`, so they cannot stop a running OpenCode server.
+- Build script guidance for stable signing with a development certificate.
+
 ### Changed
 
+- Mouse movement must travel about 40 points to pause the agent; clicks, drags, scrolls and keys still pause at once.
 - The risk gate also asks before OK or Yes in a warning dialog, Return or Space on a focused Send or Delete button, dragging onto the Trash, and typing destructive shell commands.
 - Before a click, the target is checked again: a changed role, a label that became risky, or a covering window or dialog cancels the click.
 - A failed command drops the rest of its batch, including lines still streaming, and the next screen lists what was skipped. A `done` in that turn is refused, and a task stops after three failing turns in a row that make no progress.
@@ -49,6 +63,9 @@ All notable changes to Freefall are listed here. The format follows [Keep a Chan
 
 ### Fixed
 
+- The smoke test and Settings connection test no longer stop the app's running OpenCode server.
+- A trusted app's confirmation policy no longer carries over to another app opened in the same batch.
+- Conversation mode no longer cuts off the final spoken reply.
 - The command bar cut its conversation, error messages included, down to a one-pixel sliver. Errors now show in full, with Try Again and Settings… buttons.
 - Invisible characters (zero-width spaces, direction marks) in on-screen labels could hide a Send or Delete button from the risk gate. They are now removed.
 - An approved `confirm` with unrelated text could cover a risky click that followed it (for example a `confirm "Open settings?"` before a click on "Delete account").
