@@ -86,7 +86,7 @@ final class SpeechService: SpeechListening {
             activeEngine = engine
             isListening = true
         } catch where engine != .apple {
-            ActivityLog.append("speech: \(engine.rawValue) failed (\(error.localizedDescription)), falling back to Apple")
+            ActivityLog.append("speech: \(engine.rawValue) failed (\(error)), falling back to Apple")
             let listener = makeWiredListener(for: .apple)
             try await listener.start()
             currentListener = listener

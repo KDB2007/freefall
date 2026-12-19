@@ -25,6 +25,9 @@ final class WhisperKitSpeechListener: SpeechListening {
 
     private let settings: AppSettings
     private var whisperKit: WhisperKit?
+    /// Single-flight guard: preload and the first mic start must not load concurrently —
+    /// two simultaneous CoreML loads of the same model fail ("model missing" in the app).
+    private var loadTask: Task<Void, Error>?
     private let engine = AVAudioEngine()
     private let bufferState = AudioBufferState()
     private lazy var accumulator = UtteranceAccumulator(bufferState: bufferState)
@@ -54,10 +57,8 @@ final class WhisperKitSpeechListener: SpeechListening {
             throw SpeechListenerError.microphoneDenied
         }
 
-        if whisperKit == nil {
-            try await loadWhisperKit()
-        }
-        guard let whisperKit, whisperKit.modelState == .loaded, whisperKit.tokenizer != nil else {
+        let whisperKit = try await ensureLoaded()
+        guard whisperKit.modelState == .loaded, whisperKit.tokenizer != nil else {
             throw SpeechListenerError.recognizerUnavailable(language: "WhisperKit model failed to load")
         }
 
@@ -150,10 +151,8 @@ final class WhisperKitSpeechListener: SpeechListening {
     /// Transcribes 16 kHz mono float samples. Loads the model on first use.
     /// Internal (not private) so the integration test can exercise the real local model.
     func transcribeSamples(_ samples: [Float]) async throws -> String {
-        if whisperKit == nil {
-            try await loadWhisperKit()
-        }
-        guard let whisperKit, whisperKit.modelState == .loaded else {
+        let whisperKit = try await ensureLoaded()
+        guard whisperKit.modelState == .loaded else {
             throw SpeechListenerError.recognizerUnavailable(language: "WhisperKit model failed to load")
         }
         // The resolved model is English-only (`.en` folder); never ask it for another language.
@@ -187,16 +186,54 @@ final class WhisperKitSpeechListener: SpeechListening {
     // MARK: - Model loading
 
     /// Loads the model ahead of first use so pressing the mic doesn't wait on it.
-    /// Failures are swallowed here; `start()` retries and surfaces (or falls back).
+    /// Failures are logged here; `start()` retries through the same single-flight load.
     func preload() async {
         guard whisperKit == nil else { return }
-        _ = try? await loadWhisperKit()
+        do {
+            let loaded = try await ensureLoaded()
+            let timings = loaded.currentTimings
+            ActivityLog.append("speech: whisper preload ok (\(Self.resolveModelFolder().lastPathComponent)) modelLoading=\(String(format: "%.1f", timings.modelLoading))s tokenizer=\(String(format: "%.1f", timings.tokenizerLoadTime))s")
+        } catch {
+            ActivityLog.append("speech: whisper preload failed: \(error)")
+        }
+    }
+
+    /// Loads the model once, however many callers arrive while it is loading (preload,
+    /// first mic start, tests). Concurrent CoreML loads of the same model fail, which is
+    /// what the activity log showed ("model missing") when preload raced the first start.
+    private func ensureLoaded() async throws -> WhisperKit {
+        if let whisperKit { return whisperKit }
+        if let loadTask {
+            try await loadTask.value
+            if let whisperKit { return whisperKit }
+            throw SpeechListenerError.recognizerUnavailable(language: "WhisperKit model failed to load")
+        }
+        let task = Task<Void, Error> { [weak self] in
+            guard let self else {
+                throw SpeechListenerError.recognizerUnavailable(language: "WhisperKit model failed to load")
+            }
+            try await self.loadWhisperKit()
+        }
+        loadTask = task
+        do {
+            try await task.value
+            loadTask = nil
+            guard let whisperKit else {
+                throw SpeechListenerError.recognizerUnavailable(language: "WhisperKit model failed to load")
+            }
+            return whisperKit
+        } catch {
+            loadTask = nil
+            throw error
+        }
     }
 
     private func loadWhisperKit() async throws {
         guard whisperKit == nil else { return }
         let modelFolder = Self.resolveModelFolder()
         let tokenizerFolder = Self.resolveTokenizerFolder()
+
+        ActivityLog.append("speech: whisper loading model=\(modelFolder.path) tokenizer=\(tokenizerFolder?.path ?? "nil")")
 
         guard FileManager.default.fileExists(atPath: modelFolder.path) else {
             throw SpeechListenerError.recognizerUnavailable(language: "WhisperKit model folder not found: \(modelFolder.path)")
@@ -227,10 +264,19 @@ final class WhisperKitSpeechListener: SpeechListening {
     }
 
     nonisolated static func existingModelFolder(base: URL) -> URL? {
-        for candidate in modelFolderCandidates(base: base) where FileManager.default.fileExists(atPath: candidate.path) {
+        for candidate in modelFolderCandidates(base: base) where isValidModelFolder(candidate) {
             return candidate
         }
         return nil
+    }
+
+    /// A usable WhisperKit model folder contains all three CoreML components. A partial
+    /// folder (e.g. an interrupted copy in Freefall's own models directory) must not shadow
+    /// a complete one further down the priority list.
+    nonisolated static func isValidModelFolder(_ url: URL) -> Bool {
+        ["MelSpectrogram", "AudioEncoder", "TextDecoder"].allSatisfy {
+            FileManager.default.fileExists(atPath: url.appendingPathComponent("\($0).mlmodelc").path)
+        }
     }
 
     nonisolated static func modelFolderCandidates(base: URL) -> [URL] {

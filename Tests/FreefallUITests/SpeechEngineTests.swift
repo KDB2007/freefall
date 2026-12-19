@@ -44,13 +44,21 @@ final class WhisperModelFolderTests: XCTestCase {
         return url
     }
 
+    /// Creates a folder with all three CoreML components (a valid model folder).
+    private func makeModelFolder(at url: URL) throws {
+        for component in ["MelSpectrogram", "AudioEncoder", "TextDecoder"] {
+            try FileManager.default.createDirectory(
+                at: url.appendingPathComponent("\(component).mlmodelc"), withIntermediateDirectories: true)
+        }
+    }
+
     func testPrefersFreefallModelOverGhostPepper() throws {
         let base = try tempBase()
         defer { try? FileManager.default.removeItem(at: base) }
         let own = base.appendingPathComponent("Freefall/models/whisper-small.en")
         let ghost = base.appendingPathComponent("GhostPepper/whisper-models/models/argmaxinc/whisperkit-coreml/openai_whisper-small.en")
-        try FileManager.default.createDirectory(at: own, withIntermediateDirectories: true)
-        try FileManager.default.createDirectory(at: ghost, withIntermediateDirectories: true)
+        try makeModelFolder(at: own)
+        try makeModelFolder(at: ghost)
 
         let found = WhisperKitSpeechListener.existingModelFolder(base: base)
         XCTAssertEqual(found?.path, own.path)
@@ -60,10 +68,26 @@ final class WhisperModelFolderTests: XCTestCase {
         let base = try tempBase()
         defer { try? FileManager.default.removeItem(at: base) }
         let ghost = base.appendingPathComponent("GhostPepper/whisper-models/models/argmaxinc/whisperkit-coreml/openai_whisper-small.en")
-        try FileManager.default.createDirectory(at: ghost, withIntermediateDirectories: true)
+        try makeModelFolder(at: ghost)
 
         let found = WhisperKitSpeechListener.existingModelFolder(base: base)
         XCTAssertEqual(found?.path, ghost.path)
+    }
+
+    func testPartialFolderDoesNotShadowCompleteModel() throws {
+        let base = try tempBase()
+        defer { try? FileManager.default.removeItem(at: base) }
+        // Freefall's own folder exists but is incomplete (interrupted copy): skipped.
+        let own = base.appendingPathComponent("Freefall/models/whisper-small.en")
+        try FileManager.default.createDirectory(
+            at: own.appendingPathComponent("AudioEncoder.mlmodelc"), withIntermediateDirectories: true)
+        let ghost = base.appendingPathComponent("GhostPepper/whisper-models/models/argmaxinc/whisperkit-coreml/openai_whisper-small.en")
+        try makeModelFolder(at: ghost)
+
+        let found = WhisperKitSpeechListener.existingModelFolder(base: base)
+        XCTAssertEqual(found?.path, ghost.path)
+        XCTAssertFalse(WhisperKitSpeechListener.isValidModelFolder(own))
+        XCTAssertTrue(WhisperKitSpeechListener.isValidModelFolder(ghost))
     }
 
     func testNoModelAnywhereIsNil() throws {
