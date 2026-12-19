@@ -113,6 +113,10 @@ cat > "$APP_DIR/Contents/Info.plist" <<PLIST
     <string>Freefall listens to your voice instructions when you turn on the microphone.</string>
     <key>NSSpeechRecognitionUsageDescription</key>
     <string>Freefall turns your speech into text on your Mac.</string>
+    <key>NSAccessibilityUsageDescription</key>
+    <string>Freefall reads the frontmost app's controls to move the pointer and type.</string>
+    <key>NSScreenCaptureUsageDescription</key>
+    <string>Freefall takes screenshots to observe the frontmost app.</string>
 </dict>
 </plist>
 PLIST
@@ -120,32 +124,73 @@ plutil -lint -s "$APP_DIR/Contents/Info.plist"
 
 # --- Sign ------------------------------------------------------------------------------
 
-identity="${CODESIGN_IDENTITY:-}"
-identity_label="$identity"
-if [[ -z "$identity" ]]; then
-    # Lines look like:  1) 0123...ABCD "Apple Development: Name (TEAMID)"
-    # Revoked or otherwise broken certificates carry CSSMERR_* and are skipped.
-    match="$(security find-identity -v -p codesigning 2>/dev/null \
-        | grep -v 'CSSMERR' \
-        | grep -E '"(Apple Development|Developer ID Application):' \
-        | head -n 1)" || true
-    if [[ -n "$match" ]]; then
-        identity="$(awk '{ print $2 }' <<<"$match")"
-        identity_label="$(sed -E 's/^[^"]*"(.*)"[^"]*$/\1/' <<<"$match")"
+# Identity precedence:
+#   1. CODESIGN_IDENTITY from the environment, when set ("-" forces ad hoc).
+#   2. The first valid "Apple Development" or "Developer ID Application" certificate.
+#   3. Ad hoc ("-"), which makes macOS treat every rebuild as a new app.
+#
+# `security find-identity` lines look like:
+#  1) 0123456789ABCDEF... "Apple Development: Name (TEAMID)"
+# Revoked or otherwise broken certificates carry CSSMERR_* and are skipped.
+identity_arg="-"
+identity_label="ad hoc"
+
+find_identity() {
+    local wanted="$1" name_pattern="$2" line hash name
+    while IFS= read -r line; do
+        [[ "$line" == *CSSMERR* || "$line" != *\"* ]] && continue
+        hash="$(awk '{ print $2 }' <<<"$line")"
+        name="$(sed -E 's/^[^"]*"(.*)"[^"]*$/\1/' <<<"$line")"
+        if [[ -n "$name_pattern" && ! "$name" =~ $name_pattern ]]; then
+            continue
+        fi
+        if [[ -z "$wanted" || "$hash" == "$wanted" || "$name" == "$wanted" ]]; then
+            identity_arg="$hash"
+            identity_label="$name"
+            return 0
+        fi
+    done < <(security find-identity -v -p codesigning 2>/dev/null || true)
+    return 1
+}
+
+requested_identity="${CODESIGN_IDENTITY:-}"
+if [[ "$requested_identity" == "-" ]]; then
+    : # Ad hoc requested explicitly.
+elif [[ -n "$requested_identity" ]]; then
+    if ! find_identity "$requested_identity" ""; then
+        echo "warning: CODESIGN_IDENTITY='$requested_identity' was not found among valid codesigning identities; signing ad hoc instead." >&2
     fi
+else
+    find_identity "" '^(Apple Development|Developer ID Application):' || true
 fi
 
-if [[ -z "$identity" ]]; then
-    identity="-"
+if [[ "$identity_arg" == "-" ]]; then
+    if [[ -z "$requested_identity" ]]; then
+        echo "warning: no Apple Development or Developer ID identity found; signing ad hoc." >&2
+        echo "warning: macOS ties privacy permissions to the code signature, so with an ad hoc signature" >&2
+        echo "warning: it will ask for Screen Recording, Accessibility and Microphone again after every rebuild." >&2
+        echo "warning: Set CODESIGN_IDENTITY or create a free Apple Development certificate in Xcode to avoid this." >&2
+    fi
+    echo "==> Ad-hoc signing (macOS will re-prompt for permissions after each rebuild)"
+else
+    echo "==> Signing with \"$identity_label\" (stable: permissions persist)"
+fi
+
+if ! sign_error="$(codesign --force --deep --sign "$identity_arg" "$APP_DIR" 2>&1)"; then
+    if [[ "$identity_arg" == "-" ]]; then
+        echo "error: ad hoc codesign failed:" >&2
+        echo "$sign_error" >&2
+        exit 1
+    fi
+    # The certificate was listed but signing still failed (locked keychain, denied
+    # access prompt, ...). Never fail the build over signing: fall back to ad hoc.
+    echo "warning: signing with \"$identity_label\" failed; falling back to ad hoc." >&2
+    echo "$sign_error" >&2
+    echo "==> Ad-hoc signing (macOS will re-prompt for permissions after each rebuild)"
+    identity_arg="-"
     identity_label="ad hoc"
-    echo "warning: no Apple Development or Developer ID identity found; signing ad hoc." >&2
-    echo "warning: macOS ties privacy permissions to the signature, so with an ad hoc signature" >&2
-    echo "warning: it will ask for Screen Recording, Accessibility and Microphone again after every rebuild." >&2
-    echo "warning: Set CODESIGN_IDENTITY or create a free Apple Development certificate in Xcode to avoid this." >&2
+    codesign --force --deep --sign - "$APP_DIR"
 fi
-
-echo "==> Signing with $identity_label"
-codesign --force --deep --sign "$identity" "$APP_DIR"
 codesign --verify --deep --strict "$APP_DIR"
 
 # --- Install (optional) ----------------------------------------------------------------
