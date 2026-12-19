@@ -207,6 +207,7 @@ public enum AppNotes {
 
     private static let lock = NSLock()
     nonisolated(unsafe) private static var customNotes: [String: String] = [:]
+    nonisolated(unsafe) private static var learnedNotes: [String: [String]] = [:]
 
     /// Notes from the user, keyed by bundle id. An empty string hides a built-in note.
     public static var custom: [String: String] {
@@ -218,6 +219,19 @@ public enum AppNotes {
         guard let bundleID else { return nil }
         let note = custom[bundleID] ?? builtIn[bundleID]
         return note?.isEmpty == false ? note : nil
+    }
+
+    /// What has worked and failed in this app on past tasks (the app target's PlaybookStore),
+    /// keyed by bundle id. Additive only: the user's own notes above always win.
+    public static var learned: [String: [String]] {
+        get { lock.withLock { learnedNotes } }
+        set { lock.withLock { learnedNotes = newValue } }
+    }
+
+    /// The learned entries for one app, newest last, capped for the prompt.
+    public static func learnedNote(forBundleID bundleID: String?) -> String? {
+        guard let bundleID, let list = learned[bundleID], !list.isEmpty else { return nil }
+        return list.suffix(4).joined(separator: " \u{00B7} ")
     }
 
     /// Parses an AppNotes.json file: `{"com.apple.Safari": "…"}`. Invalid files give no notes.

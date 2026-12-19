@@ -216,8 +216,20 @@ public enum ObservationFormatter {
         if let note = AppNotes.note(forBundleID: obs.bundleID) {
             out.append("app notes: " + clean(note, max: 300))
         }
+        if let learned = AppNotes.learnedNote(forBundleID: obs.bundleID) {
+            out.append("learned in this app: " + clean(learned, max: 400))
+        }
         let cur = obs.canvas.toCanvas(obs.cursor)
         out.append("canvas: \(Int(obs.canvas.size.width))x\(Int(obs.canvas.size.height))  cursor: \(Int(cur.x.rounded())),\(Int(cur.y.rounded()))")
+        // What the user is pointing at: deictic instructions ("click that", "what's this?")
+        // resolve against the smallest element under the cursor.
+        if let hit = obs.elements.filter({ !$0.frame.isEmpty && $0.frame.contains(obs.cursor) })
+            .min(by: { ($0.frame.width * $0.frame.height) < ($1.frame.width * $1.frame.height) }) {
+            var pointer = "pointer: over #\(hit.id) \(roleName(hit.role, subrole: hit.subrole))"
+            let label = clean(hit.label, max: 40)
+            if !label.isEmpty { pointer += " \"\(label)\"" }
+            out.append(pointer)
+        }
 
         if obs.screenshotJPEG != nil {
             out.append("screenshot: attached (same coordinate space as the canvas)")

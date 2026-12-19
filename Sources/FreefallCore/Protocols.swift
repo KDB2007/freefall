@@ -37,6 +37,11 @@ public enum ScreenshotPolicy: String, Sendable, CaseIterable, Equatable {
     case never
 }
 
+/// Whether Freefall asks before risky steps in an app (Settings, per bundle id).
+public enum ConfirmationPolicy: String, Sendable, Equatable {
+    case ask, never
+}
+
 /// A snapshot of the settings the agent loop needs, read at the start of each turn.
 public struct AgentSettings: Sendable, Equatable {
     public var model: String
@@ -53,12 +58,24 @@ public struct AgentSettings: Sendable, Equatable {
     public var sparseElementThreshold: Int
     /// Run simple requests ("open Safari", "new tab") without a model turn (see `InstantCommands`).
     public var instantCommands: Bool
+    /// Per-app confirmation policy by bundle id (missing = ask). Never suppresses the
+    /// executor's hard gates or model-written confirms; only Freefall's own prompts.
+    public var confirmationPolicy: [String: ConfirmationPolicy]
+    /// The microphone stays open for follow-ups (a spoken conversation): a long thread gets a
+    /// larger — still bounded — context budget before the session starts over.
+    public var conversationMode: Bool
+    /// Speech-to-text engine: "auto" (WhisperKit if local model loads, else Apple), "apple", "whisperkit".
+    public var speechEngine: String
 
     public init(model: String = "haiku", effort: String = "low", maxStepsPerTask: Int = 40,
                 screenshotPolicy: ScreenshotPolicy = .auto, customInstructions: String = "",
                 claudePath: String = "", settleDelayMs: Int = 120, sparseElementThreshold: Int = 12,
-                instantCommands: Bool = true) {
+                instantCommands: Bool = true, confirmationPolicy: [String: ConfirmationPolicy] = [:],
+                conversationMode: Bool = false, speechEngine: String = "auto") {
         self.instantCommands = instantCommands
+        self.confirmationPolicy = confirmationPolicy
+        self.conversationMode = conversationMode
+        self.speechEngine = speechEngine
         self.model = model
         self.effort = effort
         self.maxStepsPerTask = maxStepsPerTask
@@ -192,6 +209,13 @@ public protocol AgentUI: AnyObject {
     func agentMetrics(_ metrics: TurnMetrics)
     /// A new task started (the panel may clear old messages).
     func agentTaskStarted(_ instruction: String)
+    /// The task ended: true when the model wrote done, false on error, stop or decline.
+    /// Default no-op for UIs that don't need it.
+    func agentTaskFinished(successfully: Bool)
+}
+
+extension AgentUI {
+    public func agentTaskFinished(successfully: Bool) {}
 }
 
 /// The model backend: a long-lived `claude -p --input-format stream-json` process.
