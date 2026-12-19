@@ -17,8 +17,10 @@ extension ModelPreset {
 
 /// The session for an API model config: OpenCode's own backend for the OpenCode preset, else HTTP.
 @MainActor
-func makeAPISession(_ config: HTTPModelConfig) -> ClaudeSessioning {
-    config.backend == .openCode ? OpenCodeSession(configProvider: { config }) : HTTPModelSession(configProvider: { config })
+func makeAPISession(_ config: HTTPModelConfig, sharedServerFile: Bool = true) -> ClaudeSessioning {
+    config.backend == .openCode
+        ? OpenCodeSession(configProvider: { config }, sharesServerFile: sharedServerFile)
+        : HTTPModelSession(configProvider: { config })
 }
 
 /// The one session AgentController talks to. It forwards to the backend of the selected model:

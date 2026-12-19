@@ -145,7 +145,7 @@ enum TaskRunner {
             return 2
         }
         if let config = api.config {
-            session = makeAPISession(config)
+            session = makeAPISession(config, sharedServerFile: false)
             print("model: \(config.model) on \(config.providerName) (\(config.baseURL.absoluteString)), screenshots \(config.sendsImages ? "on" : "off")")
         } else {
             _ = await ClaudeCLI.status(override: settings.claudePath) // finds the CLI off the main thread

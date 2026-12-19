@@ -19,7 +19,10 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var session: ModelSessionRouter!
     private let apiKeys = APIKeyStore.shared
     private var agent: AgentController!
-    private var speech: SpeechListener!
+    private var speech: SpeechService!
+    private var soundCues: SoundCues!
+    /// Evidence model routing decides on; updated as tasks finish, read before each new task.
+    private var routingEvidence = RoutingEvidence()
     private var activity: UserActivityMonitor!
     private var hotKey: GlobalHotKey?
     private var statusItem: StatusItemController!
@@ -28,6 +31,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private var cancellables = Set<AnyCancellable>()
     private var annotationFadeTask: Task<Void, Never>?
+    /// Conversation mode: the pending mic auto-off, and whether the last phase was busy.
+    private var conversationTask: Task<Void, Never>?
+    private var wasBusy = false
+    /// Speech partial debounce for the speculative observation prefetch: at most one per utterance
+    /// and one per couple of seconds.
+    private var prefetchedThisUtterance = false
+    private var lastSpeechPrefetch: ContinuousClock.Instant?
+    /// When a reply was last stopped (or cut off by barge-in), so residual partials from the
+    /// recognizer can be ignored briefly while the synthesizer's echo fades.
+    private var speakerStoppedAt: ContinuousClock.Instant?
+    private static let echoGuardWindow: Duration = .milliseconds(250)
 
     /// The auto-detected `claude` binary. Detection can ask a login shell (up to several seconds),
     /// so it only runs off the main thread; the session's launch config just reads the result.
@@ -46,10 +60,13 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     /// The user's own app notes: ~/Library/Application Support/Freefall/AppNotes.json, `{"bundle.id": "note"}`.
     private static func loadAppNotes() {
-        guard let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first else { return }
-        let url = support.appendingPathComponent("Freefall/AppNotes.json")
-        guard let data = try? Data(contentsOf: url) else { return }
-        AppNotes.custom = AppNotes.parse(data)
+        if let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first {
+            let url = support.appendingPathComponent("Freefall/AppNotes.json")
+            if let data = try? Data(contentsOf: url) {
+                AppNotes.custom = AppNotes.parse(data)
+            }
+        }
+        PlaybookStore.shared.load()
     }
 
     func applicationDidFinishLaunching(_ notification: Notification) {
@@ -84,6 +101,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         perception = PerceptionEngine(settings: settings)
         overlay = OverlayController()
         executor = ActionExecutor(resolver: perception, overlay: overlay, settings: settings)
+        executor.onOutcome = { bundleID, command, succeeded, error in
+            PlaybookStore.shared.record(bundleID: bundleID, command: command, succeeded: succeeded, error: error)
+        }
 
         // Debug modes that run the agent without the panel (so they never read other providers' keys).
         if arguments.contains("--dry-run") {
@@ -110,16 +130,24 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
         panel = CommandPanelController(settings: settings)
         speaker = ReplySpeaker(settings: settings)
-        speech = SpeechListener(settings: settings)
-        uiFanout = AgentUIFanout(panel: panel, speaker: speaker, speech: speech)
+        speech = SpeechService(settings: settings)
+        speech.preloadIfNeeded() // Background-load the local Whisper model if that's the resolved engine.
+        soundCues = SoundCues(settings: settings)
+        uiFanout = AgentUIFanout(panel: panel, speaker: speaker, speech: speech, soundCues: soundCues)
+        uiFanout.onTaskFinished = { [weak self] successfully in
+            self?.routingTaskFinished(successfully: successfully)
+        }
+        uiFanout.onMetrics = { [weak self] metrics in
+            self?.routingEvidence.lastTurnMs = metrics.turnMs
+        }
 
         let settings = self.settings
         // Runs on the main actor at launch and on every hotkey press, so it must never block.
         session = ModelSessionRouter(
-            wantsAPI: { settings.apiPreset != nil },
+            wantsAPI: { settings.effectiveAPIPreset != nil },
             makeClaude: { [weak self] in ClaudeSession(configProvider: { [weak self] in self?.claudeLaunchConfig() }) },
             makeHTTP: { [weak self] in HTTPModelSession(configProvider: { [weak self] in self?.httpSessionConfig() }) },
-            wantsOpenCode: { settings.apiPreset?.backend == .openCode },
+            wantsOpenCode: { settings.effectiveAPIPreset?.backend == .openCode },
             makeOpenCode: { [weak self] in OpenCodeSession(configProvider: { [weak self] in self?.httpSessionConfig() }) })
         agent = AgentController(session: session, perception: perception, executor: executor, ui: uiFanout,
                                 settings: { settings.agentSettings })
@@ -134,6 +162,26 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         agent.frontmostIsSelf = {
             NSWorkspace.shared.frontmostApplication?.processIdentifier == ProcessInfo.processInfo.processIdentifier
         }
+        // An `open` in a batch switches the per-app confirmation policy to the app it opens.
+        agent.bundleIDForOpenTarget = { target in
+            let query = target.trimmingCharacters(in: .whitespacesAndNewlines
+                .union(CharacterSet(charactersIn: "\"'`“”‘’")))
+            guard !query.isEmpty else { return nil }
+            let lowered = query.lowercased()
+            if let app = NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier?.lowercased() == lowered || $0.localizedName?.lowercased() == lowered
+            }), let bundle = app.bundleIdentifier {
+                return bundle
+            }
+            // A bundle id can be resolved even when the app isn't running yet; an app name
+            // that isn't running stays unknown, so the previous app's trust is not applied.
+            guard query.contains("."), let url = NSWorkspace.shared.urlForApplication(withBundleIdentifier: query) else { return nil }
+            return Bundle(url: url)?.bundleIdentifier
+        }
+        // Speculative observation during speech backs off while the user may be typing a password.
+        agent.secureInputEnabled = { SecureInput.isEnabled }
+        agent.onPrefetchLog = { ActivityLog.append($0) }
+        agent.onTurnLog = { ActivityLog.append($0) }
 
         perception.start()
 
@@ -172,7 +220,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         settingsWindow = SettingsWindowController(
             settings: settings,
             claudeStatus: { await ClaudeCLI.status(override: settings.claudePath) },
-            permissions: permissions
+            permissions: permissions,
+            smokeTest: { [settings, perception] in
+                guard let perception else { return (false, "Perception is not ready yet.") }
+                var lines: [String] = []
+                let code = await DryRun.run(
+                    task: "What is the frontmost app? Reply with exactly one say line naming it.",
+                    options: DebugOptions(arguments: []), settings: settings, perception: perception,
+                    sink: { lines.append($0) })
+                return (code == 0, lines.joined(separator: "\n"))
+            }
         )
 
         let needsSetup = !settings.hasCompletedOnboarding
@@ -274,7 +331,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
             setSetupHint(nil)
             if preset.backend == .openCode {
                 let model = settings.model
-                if await OpenCodeCLI.resolve() == nil, settings.model == model {
+                let executable = await OpenCodeCLI.resolve()
+                if executable == nil, settings.model == model {
                     setSetupHint("OpenCode isn't installed. Get it from opencode.ai, or pick another provider in Freefall Settings.")
                 } else if settings.model == model {
                     session.warmUp() // Start OpenCode now: its first launch takes a moment.
@@ -329,7 +387,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// read again, so a replaced key still applies.
     private func httpSessionConfig() -> HTTPModelConfig? {
         let current = apiModelConfig()
-        let currentPresetID = settings.apiPreset?.id
+        let currentPresetID = settings.effectiveAPIPreset?.id
         if !session.isLaunchingAPI, agent.phase.isBusy, let launched = launchedAPI,
            currentPresetID != launched.presetID || current?.model != launched.config.model
             || current?.baseURL != launched.config.baseURL {
@@ -410,7 +468,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Sends an instruction to the agent. If Claude Code is still being located (just after launch)
     /// and is needed to start, waits for that first so the task doesn't fail with "not found".
     private func submitToAgent(_ text: String, source: InputSource) {
-        guard settings.apiPreset == nil, let lookup = claudeLookup, !session.isRunning,
+        applyRoutingForNewTask()
+        guard settings.effectiveAPIPreset == nil, let lookup = claudeLookup, !session.isRunning,
               knownClaudePath(override: settings.claudePath) == nil
         else {
             agent.submit(text, source: source)
@@ -422,9 +481,35 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }
     }
 
+    /// Model routing: before a *new* task (never mid-task, never for a steer), pick the
+    /// model tier from recent evidence and set it as this task's override. The agent loop
+    /// then launches/restarts the right backend through the normal launch-settings change.
+    private func applyRoutingForNewTask() {
+        guard settings.modelRoutingEnabled, !agent.phase.isBusy else { return }
+        let tier = RoutingPolicy.decide(evidence: routingEvidence, enabled: true)
+        let target = RoutingPolicy.resolveModel(tier: tier, standardModel: settings.model,
+                                                fastModel: settings.routingFastModel)
+        settings.routedModelOverride = target == settings.model ? nil : target
+        ActivityLog.append("routing: \(tier) -> \(target) (failures=\(routingEvidence.consecutiveFailures) stepLimit=\(routingEvidence.lastTaskHitStepLimit) lastTurnMs=\(routingEvidence.lastTurnMs.map(String.init) ?? "?"))")
+    }
+
+    /// A task ended: fold its outcome into the routing evidence and clear the override so
+    /// the next task starts from the user's selected model unless routing picks again.
+    private func routingTaskFinished(successfully: Bool) {
+        if successfully {
+            routingEvidence.consecutiveFailures = 0
+        } else {
+            routingEvidence.consecutiveFailures += 1
+        }
+        routingEvidence.lastTaskHitStepLimit = agent.lastTaskHitStepLimit
+        settings.routedModelOverride = nil
+    }
+
     // MARK: Agent state
 
     private func agentPhaseChanged(_ phase: AgentPhase) {
+        let taskEnded = wasBusy && !phase.isBusy
+        wasBusy = phase.isBusy
         activity.agentActive = phase.isBusy
         statusItem?.setBusy(phase.isBusy)
         overlay.setWorking(phase.isBusy && phase != .paused)
@@ -439,6 +524,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         default:
             annotationFadeTask?.cancel()
         }
+        if taskEnded { conversationTaskEnded() }
     }
 
     private func taskStarted() {
@@ -461,15 +547,60 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
     private func wireSpeech() {
         speech.onPartial = { [weak self] text in
-            self?.panel.setLiveTranscript(text.isEmpty ? nil : text)
+            guard let self else { return }
+            if text.isEmpty {
+                self.panel.setLiveTranscript(nil)
+                self.prefetchedThisUtterance = false
+                return
+            }
+            // Barge-in: the user started talking over a reply, so silence it immediately.
+            if self.speaker.isSpeaking {
+                self.speaker.stop()
+                self.speakerStoppedAt = ContinuousClock.now
+                return
+            }
+            // Ignore residual partials just after a reply stops: the recognizer may still be
+            // transcribing Freefall's own voice.
+            if let stoppedAt = self.speakerStoppedAt,
+               stoppedAt.duration(to: .now) < Self.echoGuardWindow {
+                return
+            }
+            self.speakerStoppedAt = nil
+            self.panel.setLiveTranscript(text)
+            // Start observing the screen while the user is still talking, at most once per
+            // utterance and once every couple of seconds. `prefetchForSpeech` itself no-ops
+            // while busy or in secure input.
+            guard self.speech.isListening, !self.prefetchedThisUtterance else { return }
+            let now = ContinuousClock.now
+            if let last = self.lastSpeechPrefetch, last.duration(to: now) < .seconds(2) { return }
+            self.prefetchedThisUtterance = true
+            self.lastSpeechPrefetch = now
+            self.agent.prefetchForSpeech()
         }
         speech.onUtterance = { [weak self] text in
             guard let self else { return }
             let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmed.isEmpty else { return }
+            // Defensive barge-in and echo guard: never submit speech captured while/just after
+            // a reply was playing.
+            if self.speaker.isSpeaking {
+                self.speaker.stop()
+                self.speakerStoppedAt = ContinuousClock.now
+            }
+            if let stoppedAt = self.speakerStoppedAt,
+               stoppedAt.duration(to: .now) < Self.echoGuardWindow {
+                return
+            }
+            self.speakerStoppedAt = nil
+            self.prefetchedThisUtterance = false
             self.panel.setLiveTranscript(nil)
             self.panel.voiceCommitted(trimmed)
-            self.submitToAgent(trimmed, source: .voice)
+            if self.agent.phase.isBusy, VoiceIntent.classify(trimmed) == .abort {
+                self.stopTask()
+            } else {
+                self.submitToAgent(trimmed, source: .voice)
+            }
+            self.scheduleConversationExpiry()
         }
         speech.onLevel = { [weak self] level in self?.panel.setVoiceLevel(level) }
         speech.onError = { [weak self] message in
@@ -482,6 +613,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private func toggleVoice() {
         if speech.isListening {
             // Send what was heard but not yet committed (the user may click off right after speaking).
+            conversationTask?.cancel()
             speech.stopAndCommit()
             panel.setListening(false)
             panel.setLiveTranscript(nil)
@@ -492,6 +624,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                 do {
                     try await self.speech.start()
                     self.panel.setListening(true)
+                    self.scheduleConversationExpiry()
                     self.agent.prewarm()
                     self.session.warmUp() // The session may already be running: still open the API connection.
                 } catch {
@@ -499,6 +632,51 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
                     self.panel.agentError(error.localizedDescription)
                 }
             }
+        }
+    }
+
+    // MARK: Conversation mode
+
+    /// A task ended (done or error) while conversation mode is on: keep the microphone
+    /// open so the next thing the user says is the next instruction, no hotkey needed.
+    /// Starts listening only when the bar is on screen - a hidden bar stays hidden.
+    private func conversationTaskEnded() {
+        guard settings.conversationMode else { return }
+        scheduleConversationExpiry()
+        guard panel.isVisible, !speech.isListening else { return }
+        Task { [weak self] in
+            guard let self else { return }
+            // Let the final spoken reply finish before the microphone opens: stopping the speaker
+            // here cut off the reply when "Speak replies" was on.
+            while self.speaker.isSpeaking, !Task.isCancelled {
+                try? await Task.sleep(for: .milliseconds(100))
+            }
+            guard !Task.isCancelled, self.settings.conversationMode, !self.speech.isListening,
+                  !self.agent.phase.isBusy else { return }
+            do {
+                try await self.speech.start()
+                self.panel.setListening(true)
+                self.agent.prewarm()
+                self.session.warmUp()
+            } catch {
+                self.panel.setListening(false)
+                ActivityLog.append("conversation: could not start listening: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    /// Renews the conversation window: the mic turns itself off after this long without
+    /// a finished task or a spoken instruction. No-op unless conversation mode is on.
+    private func scheduleConversationExpiry() {
+        guard settings.conversationMode else { return }
+        conversationTask?.cancel()
+        conversationTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(120))
+            guard let self, !Task.isCancelled, self.settings.conversationMode,
+                  self.speech.isListening, !self.agent.phase.isBusy else { return }
+            self.speech.stop()
+            self.panel.setListening(false)
+            self.panel.setLiveTranscript(nil)
         }
     }
 
@@ -842,34 +1020,108 @@ extension AppDelegate: PanelDelegate {
 /// Forwards the agent's UI calls to the panel, speaks replies when enabled, and lets the
 /// app react to new tasks.
 @MainActor
+/// Append-only activity log (~/Library/Application Support/Freefall/activity.log): every task,
+/// step note, reply and error the agent produces, timestamped. The panel shows the moment; this
+/// keeps the record, so "it did nothing" can be answered from the file instead of guesswork.
+/// Capped at 1 MB: when it would pass the cap it rotates to activity.log.1 and starts fresh.
+enum ActivityLog {
+    static let maxBytes = 1_000_000
+
+    static var url: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? URL(fileURLWithPath: NSHomeDirectory()).appendingPathComponent("Library/Application Support")
+        return base.appendingPathComponent("Freefall/activity.log")
+    }
+
+    private static let stamp: DateFormatter = {
+        let f = DateFormatter()
+        f.dateFormat = "yyyy-MM-dd HH:mm:ss"
+        return f
+    }()
+
+    static func append(_ text: String) {
+        let line = "\(stamp.string(from: Date()))  \(text)\n"
+        let url = url
+        let directory = url.deletingLastPathComponent()
+        try? FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
+        let data = Data(line.utf8)
+        if let size = (try? FileManager.default.attributesOfItem(atPath: url.path)[.size] as? NSNumber)?.intValue,
+           size + data.count > maxBytes {
+            let old = directory.appendingPathComponent("activity.log.1")
+            try? FileManager.default.removeItem(at: old)
+            try? FileManager.default.moveItem(at: url, to: old)
+        }
+        if let handle = try? FileHandle(forWritingTo: url) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: data)
+        } else {
+            try? data.write(to: url, options: .atomic)
+        }
+    }
+
+    static func open() {
+        if !FileManager.default.fileExists(atPath: url.path) { append("activity log started") }
+        NSWorkspace.shared.open(url)
+    }
+}
+
 final class AgentUIFanout: AgentUI {
     private let panel: CommandPanelController
     private let speaker: ReplySpeaker
-    private let speech: SpeechListener
+    private let speech: SpeechListening
+    private let soundCues: SoundCues
     var onTaskStarted: (() -> Void)?
+    /// App-layer observers (model-routing evidence).
+    var onTaskFinished: ((_ successfully: Bool) -> Void)?
+    var onMetrics: ((_ metrics: TurnMetrics) -> Void)?
 
-    init(panel: CommandPanelController, speaker: ReplySpeaker, speech: SpeechListener) {
+    init(panel: CommandPanelController, speaker: ReplySpeaker, speech: SpeechListening, soundCues: SoundCues) {
         self.panel = panel
         self.speaker = speaker
         self.speech = speech
+        self.soundCues = soundCues
     }
 
     func agentPhaseChanged(_ phase: AgentPhase) { panel.agentPhaseChanged(phase) }
-    func agentActivity(_ text: String?) { panel.agentActivity(text) }
+    func agentActivity(_ text: String?) {
+        panel.agentActivity(text)
+        if let text {
+            ActivityLog.append("step: \(text)")
+            soundCues.tick()
+        }
+    }
 
     func agentSaid(_ text: String) {
+        ActivityLog.append("said: \(text)")
         panel.agentSaid(text)
         // Don't talk over the microphone: the recognizer would transcribe our own voice.
         if !speech.isListening { speaker.speak(text) }
     }
 
-    func agentError(_ text: String) { panel.agentError(text) }
+    func agentError(_ text: String) {
+        ActivityLog.append("error: \(text)")
+        panel.agentError(text)
+    }
     func agentConfirm(_ question: String) async -> Bool { await panel.agentConfirm(question) }
-    func agentMetrics(_ metrics: TurnMetrics) { panel.agentMetrics(metrics) }
+    func agentMetrics(_ metrics: TurnMetrics) {
+        ActivityLog.append("turn: firstToken=\(metrics.firstTokenMs.map { "\($0)ms" } ?? "?") firstAction=\(metrics.firstActionMs.map { "\($0)ms" } ?? "?") turn=\(metrics.turnMs.map { "\($0)ms" } ?? "?")")
+        onMetrics?(metrics)
+        panel.agentMetrics(metrics)
+    }
 
     func agentTaskStarted(_ instruction: String) {
+        ActivityLog.append("task: \(instruction)")
         speaker.stop()
         onTaskStarted?()
         panel.agentTaskStarted(instruction)
+    }
+
+    func agentTaskFinished(successfully: Bool) {
+        // Only a completed task teaches the playbook: steps from a failed or stopped
+        // task are flailing, however cleanly they executed.
+        if successfully { PlaybookStore.shared.commitPending() } else { PlaybookStore.shared.discardPending() }
+        soundCues.finish(successfully: successfully)
+        onTaskFinished?(successfully)
     }
 }
