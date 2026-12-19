@@ -30,6 +30,12 @@ import os
 @MainActor
 final class ActionExecutor: ActionExecuting {
     weak var delegate: ActionExecutorDelegate?
+    /// Learned-playbook hook: (bundleID, command, succeeded, error) for every UI action.
+    var onOutcome: ((_ bundleID: String, _ command: String, _ succeeded: Bool, _ error: String?) -> Void)?
+    private var lastAnnouncedDescription: String?
+    /// Screen point of the last bare point click, awaiting focus verification before keys
+    /// are posted (see verifyPointClickFocus). Nil after any element click or other action.
+    private var pendingPointClick: CGPoint?
 
     var isPaused = false {
         didSet {
@@ -250,6 +256,14 @@ final class ActionExecutor: ActionExecuting {
 
     private func perform(_ action: Action, generation gen: Int) async {
         let started = ContinuousClock.now
+        lastAnnouncedDescription = nil
+        // The app this action is aimed at, captured before it (or an open) changes the frontmost app.
+        let outcomeBundleID = NSWorkspace.shared.frontmostApplication?.bundleIdentifier
+        // A point click's focus check applies only to the very next keyboard action.
+        switch action {
+        case .click, .type, .key: break
+        default: pendingPointClick = nil
+        }
         if action.touchesUI {
             // An approved `confirm` that mentioned a password covers the next action that does
             // something, and only that one.
@@ -263,11 +277,13 @@ final class ActionExecutor: ActionExecuting {
             approvedConfirmText = nil
         }
         let outcome: String
+        var failureMessage: String?
         do {
             try await execute(action, generation: gen)
             outcome = "done"
         } catch ExecutorError.failed(let message) {
             outcome = "failed"
+            failureMessage = message
             if gen == generation {
                 addFeedback(message)
                 if BatchDrop.failureDropsRest(action) {
@@ -291,6 +307,21 @@ final class ActionExecutor: ActionExecuting {
         }
         let elapsed = (ContinuousClock.now - started).actuationMilliseconds
         Self.logger.debug("\(action.actuationKind, privacy: .public) \(outcome, privacy: .public) in \(elapsed, format: .fixed(precision: 1)) ms")
+        if action.touchesUI, outcome == "done" || outcome == "failed", let outcomeBundleID,
+           let entry = Self.playbookEntry(for: action, description: lastAnnouncedDescription) {
+            onOutcome?(outcomeBundleID, entry, outcome == "done", failureMessage)
+        }
+    }
+
+    /// What a finished action teaches the playbook. Typed/set text is never recorded.
+    private static func playbookEntry(for action: Action, description: String?) -> String? {
+        switch action {
+        case .type(_): return "type text (value withheld)"
+        case .set(_, _): return "set field (value withheld)"
+        case .click(.point, _, _, _): return nil // raw coordinates teach nothing next time
+        case .open(_): return nil // an open belongs to the app it opened, not the one before it
+        default: return description ?? action.shortDescription
+        }
     }
 
     private func execute(_ action: Action, generation gen: Int) async throws {
@@ -336,6 +367,7 @@ final class ActionExecutor: ActionExecuting {
         case .type(let text):
             await prepareKeyboard()
             try await ensureKeyboardTarget()
+            try await verifyPointClickFocus()
             let field = await ActuationAX.focusedField()
             try Task.checkCancellation()
             announce(action, Self.typeDescription(Self.firstPart(of: text), into: field))
@@ -356,6 +388,7 @@ final class ActionExecutor: ActionExecuting {
             }
             await prepareKeyboard()
             try await ensureKeyboardTarget()
+            try await verifyPointClickFocus()
             try Task.checkCancellation()
             try await pressCheckingLiveTargets(combos, generation: gen)
             await settle(Self.keySettle)
@@ -415,6 +448,7 @@ final class ActionExecutor: ActionExecuting {
     }
 
     private func announce(_ action: Action, _ description: String) {
+        lastAnnouncedDescription = description
         delegate?.executorWillPerform(action, description: description)
     }
 
@@ -424,6 +458,7 @@ final class ActionExecutor: ActionExecuting {
         try await withPointerPassThrough(at: [target.point]) {
             await glide(to: target.point)
             try Task.checkCancellation()
+            overlay.showTargetHalo(at: target.point)
 
             // Menu items respond reliably to AXPress (no hover/timing issues); fall back to clicking.
             if button == .left, count == 1, modifiers.isEmpty,
@@ -433,6 +468,7 @@ final class ActionExecutor: ActionExecuting {
                 try Task.checkCancellation()
                 if outcome == .performed {
                     overlay.showClickRipple(at: target.point)
+                    pendingPointClick = nil
                     await settle(Self.clickSettle)
                     return
                 }
@@ -440,6 +476,9 @@ final class ActionExecutor: ActionExecuting {
 
             await input.click(at: target.point, button: button, count: count, modifiers: modifiers)
             overlay.showClickRipple(at: target.point)
+            // Remember a bare point click: the next type/key first verifies that focus
+            // landed in a field containing this point (verifyPointClickFocus).
+            pendingPointClick = target.element == nil ? target.point : nil
             await settle(Self.clickSettle)
         }
     }
@@ -538,6 +577,42 @@ final class ActionExecutor: ActionExecuting {
             }
         }
     }
+
+    /// After a bare point click (no element), the next keyboard action must not type blind:
+    /// poll the focused field briefly and refuse when focus sits in a different text field
+    /// than the one clicked - the click missed, or focus never left an earlier field (search
+    /// boxes in Electron apps). No readable field containing the point (some apps report
+    /// none, or a container) proceeds as before after the same short wait.
+    private func verifyPointClickFocus() async throws {
+        guard let point = pendingPointClick else { return }
+        pendingPointClick = nil
+        let started = ContinuousClock.now
+        let deadline = started + Self.focusLandTimeout
+        // When the app reports no readable text field at all, don't wait the full timeout:
+        // give focus a moment to appear, then proceed as before.
+        let unreadableDeadline = started + Self.focusLandPoll * 2
+        var sawReadableField = false
+        while true {
+            let field = await ActuationAX.focusedField()
+            try Task.checkCancellation()
+            if let element = field.element, let role = field.role,
+               Self.textFieldRoles.contains(role),
+               let frame = await ActuationAX.frame(of: element) {
+                sawReadableField = true
+                if frame.insetBy(dx: -6, dy: -6).contains(point) { return }
+                if ContinuousClock.now >= deadline {
+                    throw ExecutorError.failed("keys not sent: clicking at \(Int(point.x)),\(Int(point.y)) focused a different field; click the intended field, then type")
+                }
+            } else if !sawReadableField, ContinuousClock.now >= unreadableDeadline {
+                return
+            }
+            if ContinuousClock.now >= deadline { return }
+            await settle(Self.focusLandPoll)
+            try Task.checkCancellation()
+        }
+    }
+
+    private static let textFieldRoles: Set<String> = ["AXTextField", "AXTextArea", "AXSearchField", "AXComboBox"]
 
     /// Runs a pointer action while Freefall's own windows at `points` let mouse events through.
     /// Perception never shows those windows (the command panel at the top center of the screen),

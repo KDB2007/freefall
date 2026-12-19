@@ -28,8 +28,11 @@ final class UserActivityMonitor: UserActivityMonitoring {
     var onDoubleEscape: (() -> Void)?
 
     private enum Tuning {
-        /// Accumulated real pointer travel (points) that counts as taking over.
-        static let movementThreshold: CGFloat = 6
+        /// Accumulated real pointer travel (points) that counts as taking over. Deliberately
+        /// generous: pointing at something (a flick to hover an element, feeding the model's
+        /// "pointer:" line) must not pause the agent - only grabbing the mouse does. Clicks,
+        /// drags, scrolls and keys still take over immediately regardless.
+        static let movementThreshold: CGFloat = 40
         /// Pointer travel older than this is forgotten, so slow drift never adds up to a takeover.
         static let movementMemory: TimeInterval = 0.5
         /// Quiet time after a takeover before `onUserIdle`.

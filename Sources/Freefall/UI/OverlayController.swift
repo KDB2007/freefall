@@ -216,6 +216,7 @@ final class OverlayController: OverlayPresenting {
         cursorShown = true
         updateWindowVisibility()
 
+        var trailSegments: [CALayer] = []
         withoutImplicitAnimations {
             for overlay in overlays {
                 let badge = overlay.cursor
@@ -240,6 +241,20 @@ final class OverlayController: OverlayPresenting {
                 move.duration = glide
                 move.timingFunction = CAMediaTimingFunction(name: .easeOut)
                 badge.add(move, forKey: "move")
+                if hypot(point.x - from.x, point.y - from.y) > 24 {
+                    let segment = Self.makeTrailSegment(from: from, to: point, scale: overlay.scale)
+                    overlay.addDrawing(segment)
+                    trailSegments.append(segment)
+                }
+            }
+        }
+        if !trailSegments.isEmpty {
+            transientCount += 1
+            afterDelay(0.9) { [weak self] in
+                withoutImplicitAnimations { trailSegments.forEach { $0.removeFromSuperlayer() } }
+                guard let self else { return }
+                self.transientCount -= 1
+                self.updateWindowVisibility()
             }
         }
         scheduleCursorAutoHide(after: glide + Self.cursorAutoHideDelay)
@@ -269,17 +284,67 @@ final class OverlayController: OverlayPresenting {
         }
     }
 
+    /// A larger, slower ring than the click ripple: it announces where the agent is
+    /// aiming just before the click lands, so the target reads before the action.
+    func showTargetHalo(at point: CGPoint) {
+        let targets = overlays.filter { $0.quartzFrame.insetBy(dx: -30, dy: -30).contains(point) }
+        guard !targets.isEmpty else { return }
+        transientCount += 1
+        updateWindowVisibility()
+
+        let duration: CFTimeInterval = 0.45
+        let fromScale: CGFloat = reduceMotion ? 1 : 0.55
+        let rings = withoutImplicitAnimations {
+            targets.map { overlay -> CALayer in
+                let ring = Self.makeRipple(at: point, scale: overlay.scale, fromScale: fromScale,
+                                           duration: duration, radius: 30, lineWidth: 3)
+                overlay.addDrawing(ring)
+                return ring
+            }
+        }
+
+        afterDelay(duration) { [weak self] in
+            withoutImplicitAnimations { rings.forEach { $0.removeFromSuperlayer() } }
+            guard let self else { return }
+            self.transientCount -= 1
+            self.updateWindowVisibility()
+        }
+    }
+
+    /// A fading line tracing the badge's path: the pointer's recent travel stays visible
+    /// briefly after it passes, so a multi-step move reads as one gesture.
+    private static func makeTrailSegment(from start: CGPoint, to end: CGPoint, scale: CGFloat) -> CAShapeLayer {
+        let path = CGMutablePath()
+        path.move(to: start)
+        path.addLine(to: end)
+        let line = CAShapeLayer()
+        line.path = path
+        line.strokeColor = Brand.accent.cgColor
+        line.fillColor = nil
+        line.lineWidth = 2.5
+        line.lineCap = .round
+        line.contentsScale = scale
+        line.opacity = 0.55
+        let fade = CABasicAnimation(keyPath: "opacity")
+        fade.fromValue = 0.55
+        fade.toValue = 0
+        fade.duration = 0.9
+        fade.timingFunction = CAMediaTimingFunction(name: .easeOut)
+        line.add(fade, forKey: "trailFade")
+        return line
+    }
+
     /// An accent ring that expands from `fromScale` to full size while fading out.
-    private static func makeRipple(at point: CGPoint, scale: CGFloat, fromScale: CGFloat, duration: CFTimeInterval) -> CALayer {
-        let radius: CGFloat = 22
+    private static func makeRipple(at point: CGPoint, scale: CGFloat, fromScale: CGFloat, duration: CFTimeInterval,
+                                   radius: CGFloat = 22, lineWidth: CGFloat = 2) -> CALayer {
         let ring = CAShapeLayer()
         ring.bounds = CGRect(x: 0, y: 0, width: radius * 2, height: radius * 2)
         ring.position = point
         ring.path = CGPath(ellipseIn: ring.bounds.insetBy(dx: 1.5, dy: 1.5), transform: nil)
         ring.fillColor = Brand.accentSoft.cgColor
         ring.strokeColor = Brand.accent.cgColor
-        ring.lineWidth = 2
         ring.contentsScale = scale
+        ring.lineWidth = lineWidth
         ring.opacity = 0
 
         let grow = CABasicAnimation(keyPath: "transform.scale")

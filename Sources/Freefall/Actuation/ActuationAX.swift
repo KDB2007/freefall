@@ -104,6 +104,25 @@ enum ActuationAX {
         return await Task.detached(priority: .userInitiated) { readFocusedField(context) }.value
     }
 
+    /// The element's frame in screen coordinates (top-left origin), nil if unreadable.
+    static func frame(of element: AXUIElement) async -> CGRect? {
+        await Task.detached(priority: .userInitiated) {
+            func axValue(_ attribute: String) -> AXValue? {
+                var raw: CFTypeRef?
+                guard AXUIElementCopyAttributeValue(element, attribute as CFString, &raw) == .success,
+                      let raw, CFGetTypeID(raw) == AXValueGetTypeID() else { return nil }
+                return unsafeBitCast(raw, to: AXValue.self)
+            }
+            guard let positionValue = axValue(kAXPositionAttribute),
+                  let sizeValue = axValue(kAXSizeAttribute) else { return nil }
+            var point = CGPoint.zero
+            var size = CGSize.zero
+            guard AXValueGetValue(positionValue, .cgPoint, &point), AXValueGetValue(sizeValue, .cgSize, &size),
+                  point.x.isFinite, point.y.isFinite, size.width.isFinite, size.height.isFinite else { return nil }
+            return CGRect(origin: point, size: size)
+        }.value
+    }
+
     /// The focused text element and its current length and selection, to notice when a paste
     /// has landed. Nil when there is no readable text element outside Freefall.
     @MainActor
