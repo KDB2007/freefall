@@ -23,6 +23,9 @@ public final class OpenCodeSession: ClaudeSessioning {
     public private(set) var isRunning = false
 
     private let configProvider: @MainActor () -> HTTPModelConfig?
+    /// Whether this session owns the shared `server.pid` file (so a crash's leftover is stopped
+    /// at launch). Helper sessions pass false: they must not kill the app's own server.
+    private let sharesServerFile: Bool
     private let urlSession: URLSession
     private let streamSession: URLSession
 
@@ -30,6 +33,9 @@ public final class OpenCodeSession: ClaudeSessioning {
     private var launchTask: Task<Void, Never>?
     private var eventTask: Task<Void, Never>?
     private var sessionID: String?
+    /// The model the v2 session was created with / last switched to (2.x keeps the model on
+    /// the session, unlike 1.x prompts); nil until a v2 session exists.
+    private var lastSentModelRef: String?
     private var generation: UInt64 = 0
 
     private var queue: [QueuedTurn] = []
@@ -48,7 +54,7 @@ public final class OpenCodeSession: ClaudeSessioning {
     private final class ActiveTurn {
         let id: UInt64
         let config: HTTPModelConfig
-        var reader: OpenCodeTurnReader
+        var reader: any OpenCodeReading
         let startedAt = ContinuousClock.now
         var promptTask: Task<Void, Never>?
         var sawBusy = false
@@ -61,17 +67,18 @@ public final class OpenCodeSession: ClaudeSessioning {
         /// Tools the model tried to call this turn (each one rejected).
         var rejectedTools: [String] = []
 
-        init(id: UInt64, config: HTTPModelConfig, sessionID: String) {
+        init(id: UInt64, config: HTTPModelConfig, reader: any OpenCodeReading) {
             self.id = id
             self.config = config
-            self.reader = OpenCodeTurnReader(sessionID: sessionID)
+            self.reader = reader
         }
 
         var durationMs: Int { HTTPModelSession.milliseconds(startedAt.duration(to: .now)) }
     }
 
-    public init(configProvider: @escaping @MainActor () -> HTTPModelConfig?) {
+    public init(configProvider: @escaping @MainActor () -> HTTPModelConfig?, sharesServerFile: Bool = true) {
         self.configProvider = configProvider
+        self.sharesServerFile = sharesServerFile
         let configuration = URLSessionConfiguration.ephemeral
         configuration.urlCache = nil
         configuration.httpCookieStorage = nil
@@ -184,7 +191,11 @@ public final class OpenCodeSession: ClaudeSessioning {
         launchTask = Task { [weak self] in
             do {
                 guard let executable = await OpenCodeCLI.resolve() else { throw OpenCodeError.notInstalled }
-                let server = try await OpenCodeServerProcess.launch(executable: executable, agentPrompt: prompt) { detail in
+                // 2.x speaks the HttpApi under /api; 1.x the classic routes. An unknown
+                // version counts as 1.x: a wrong guess fails the first request loudly.
+                let major = await OpenCodeCLI.majorVersion(of: executable) ?? 1
+                let server = try await OpenCodeServerProcess.launch(executable: executable, majorVersion: major,
+                                                                    agentPrompt: prompt, sharedPidFile: self?.sharesServerFile ?? true) { detail in
                     Task { @MainActor in owner.value?.serverExited(generation: gen, detail: detail) }
                 }
                 guard let self, self.generation == gen else {
@@ -198,6 +209,9 @@ public final class OpenCodeSession: ClaudeSessioning {
             } catch {
                 guard let self, self.generation == gen else { return }
                 self.launchTask = nil
+                // Not running: the next send()/start() relaunches, instead of queueing a turn
+                // behind a server that will never exist (which hung the panel in "thinking").
+                self.isRunning = false
                 self.failQueued(message: (error as? LocalizedError)?.errorDescription ?? "OpenCode didn't start.")
             }
         }
@@ -206,14 +220,37 @@ public final class OpenCodeSession: ClaudeSessioning {
     private func createSession(generation gen: UInt64, server: OpenCodeServerProcess) {
         Task { [weak self] in
             do {
-                let created = try await self?.post(server, path: "/session", body: ["title": "Freefall"])
+                let created: [String: Any]?
+                if server.majorVersion >= 2 {
+                    // 2.x: agent and model belong to the session, responses wrap in "data".
+                    // The ruleset denies every tool except read, which must ask (and is
+                    // rejected by rejectPermission), so no tool ever runs.
+                    let ref = OpenCodeCLI.split(model: ((try? self?.validConfig().model) ?? nil) ?? "")
+                    created = try await self?.post(server, path: "/api/session", body: [
+                        "title": "Freefall",
+                        "agent": OpenCodeCLI.agentName,
+                        "model": ["id": ref.modelID, "providerID": ref.providerID],
+                        "permissions": [
+                            ["action": "*", "resource": "*", "effect": "deny"] as [String: Any],
+                            ["action": "read", "resource": "*", "effect": "ask"] as [String: Any],
+                        ],
+                    ])
+                } else {
+                    created = try await self?.post(server, path: "/session", body: ["title": "Freefall"])
+                }
                 guard let self, self.generation == gen else { return }
-                guard let id = created?["id"] as? String else { throw OpenCodeError.failed("OpenCode didn't create a session.") }
+                let wrapped = created?["data"] as? [String: Any]
+                guard let id = (wrapped?["id"] as? String) ?? (created?["id"] as? String) else { throw OpenCodeError.failed("OpenCode didn't create a session.") }
+                if server.majorVersion >= 2, let createdModel = try? self.validConfig().model {
+                    self.lastSentModelRef = createdModel
+                }
                 self.sessionID = id
                 self.deliverLater([.initialized(sessionID: id, model: (try? self.validConfig().model) ?? "")])
                 self.startNextTurnIfIdle()
             } catch {
                 guard let self, self.generation == gen else { return }
+                self.stopServer()
+                self.isRunning = false
                 self.failQueued(message: "OpenCode: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
             }
         }
@@ -228,6 +265,7 @@ public final class OpenCodeSession: ClaudeSessioning {
         server?.stop()
         server = nil
         sessionID = nil
+        lastSentModelRef = nil
     }
 
     private func serverExited(generation gen: UInt64, detail: String) {
@@ -237,6 +275,8 @@ public final class OpenCodeSession: ClaudeSessioning {
         if let turn = active {
             fail(turn, message: "OpenCode stopped unexpectedly\(last.isEmpty ? "" : ": \(last)").")
         }
+        // Queued turns still need a server: relaunch, or they would wait forever.
+        if !queue.isEmpty { launchIfNeeded() }
         flushOutbox()
     }
 
@@ -244,7 +284,7 @@ public final class OpenCodeSession: ClaudeSessioning {
 
     private func startEventStream(server: OpenCodeServerProcess, generation gen: UInt64) {
         eventTask?.cancel()
-        var request = URLRequest(url: server.url.appendingPathComponent("event"))
+        var request = URLRequest(url: server.url.appendingPathComponent(server.majorVersion >= 2 ? "api/event" : "event"))
         request.setValue(server.authorization, forHTTPHeaderField: "Authorization")
         request.setValue("text/event-stream", forHTTPHeaderField: "Accept")
         let session = streamSession
@@ -269,12 +309,18 @@ public final class OpenCodeSession: ClaudeSessioning {
         }
     }
 
+    private static func makeReader(sessionID: String, majorVersion: Int) -> any OpenCodeReading {
+        majorVersion >= 2
+            ? OpenCodeV2TurnReader(sessionID: sessionID)
+            : OpenCodeTurnReader(sessionID: sessionID)
+    }
+
     private func receive(line: String) {
         guard let turn = active else {
             // A tool request after its turn ended (failed, interrupted): reject it anyway, or OpenCode's session
             // waits for an answer forever and later prompts queue behind it.
             if let sessionID, line.contains("permission") {
-                var reader = OpenCodeTurnReader(sessionID: sessionID)
+                var reader: any OpenCodeReading = Self.makeReader(sessionID: sessionID, majorVersion: server?.majorVersion ?? 1)
                 for case let .permissionAsked(requestID, _) in reader.read(line: line) {
                     rejectPermission(requestID, sessionID: sessionID, withMessage: false)
                 }
@@ -288,6 +334,9 @@ public final class OpenCodeSession: ClaudeSessioning {
         }
         #endif
         if line.contains("\"session.status\""), line.contains("\"busy\""), line.contains(turn.reader.sessionID) {
+            turn.sawBusy = true
+        }
+        if line.contains("\"session.execution.started\""), line.contains(turn.reader.sessionID) {
             turn.sawBusy = true
         }
         for signal in turn.reader.read(line: line) {
@@ -350,7 +399,8 @@ public final class OpenCodeSession: ClaudeSessioning {
     }
 
     private func begin(_ next: QueuedTurn, config: HTTPModelConfig, server: OpenCodeServerProcess, sessionID: String) {
-        let turn = ActiveTurn(id: next.id, config: config, sessionID: sessionID)
+        let turn = ActiveTurn(id: next.id, config: config,
+                              reader: Self.makeReader(sessionID: sessionID, majorVersion: server.majorVersion))
         active = turn
         var parts: [[String: Any]] = []
         if let image = next.imageJPEG, config.sendsImages {
@@ -366,7 +416,22 @@ public final class OpenCodeSession: ClaudeSessioning {
         ]
         turn.promptTask = Task { [weak self] in
             do {
-                _ = try await self?.post(server, path: "/session/\(sessionID)/prompt_async", body: body)
+                if server.majorVersion >= 2 {
+                    // 2.x: the model sits on the session (switch it if it changed); the
+                    // text and any screenshot ride in one prompt body.
+                    if self?.lastSentModelRef != config.model {
+                        _ = try await self?.post(server, path: "/api/session/\(sessionID)/model",
+                                                 body: ["model": ["id": model.modelID, "providerID": model.providerID]])
+                        self?.lastSentModelRef = config.model
+                    }
+                    var promptBody: [String: Any] = ["text": next.text]
+                    if let image = next.imageJPEG, config.sendsImages {
+                        promptBody["files"] = [["uri": "data:image/jpeg;base64," + image.base64EncodedString()]]
+                    }
+                    _ = try await self?.post(server, path: "/api/session/\(sessionID)/prompt", body: promptBody)
+                } else {
+                    _ = try await self?.post(server, path: "/session/\(sessionID)/prompt_async", body: body)
+                }
             } catch {
                 guard let self, self.active === turn, !Task.isCancelled else { return }
                 self.fail(turn, message: "OpenCode didn't accept the message: \((error as? LocalizedError)?.errorDescription ?? error.localizedDescription)")
@@ -448,6 +513,23 @@ public final class OpenCodeSession: ClaudeSessioning {
     private func rejectPermission(_ requestID: String, sessionID: String, withMessage: Bool) {
         guard let server else { return }
         openCodeLog.info("Rejecting an OpenCode tool permission request")
+        if server.majorVersion >= 2 {
+            // 2.x: one reply endpoint, "decision" instead of "reply".
+            var reply: [String: Any] = ["decision": "reject"]
+            if withMessage { reply["message"] = Self.toolRejection }
+            Task { [weak self] in
+                guard let self else { return }
+                do {
+                    _ = try await self.post(server, path: "/api/session/\(sessionID)/permission/\(requestID)/reply", body: reply)
+                } catch where Self.isNotFound(error) {
+                    return
+                } catch {
+                    openCodeLog.error("Couldn't reject a tool permission request; aborting the run")
+                    self.abortOpenCodeSession(server: server, sessionID: sessionID)
+                }
+            }
+            return
+        }
         var body: [String: Any] = ["reply": "reject"]
         // With a message, OpenCode hands the rejection back to the model in the same turn, so it can still
         // answer with commands (instead of the turn ending with no reply).
@@ -484,7 +566,8 @@ public final class OpenCodeSession: ClaudeSessioning {
     }
 
     private func abortOpenCodeSession(server: OpenCodeServerProcess, sessionID: String) {
-        Task { [weak self] in _ = try? await self?.post(server, path: "/session/\(sessionID)/abort", body: [:]) }
+        let path = server.majorVersion >= 2 ? "/api/session/\(sessionID)/interrupt" : "/session/\(sessionID)/abort"
+        Task { [weak self] in _ = try? await self?.post(server, path: path, body: [:]) }
     }
 
     private func dropTurns() {
@@ -554,7 +637,7 @@ public final class OpenCodeSession: ClaudeSessioning {
         probe.systemPrompt = "Reply with exactly the word: done"
         probe.exampleUser = ""
         probe.exampleReply = ""
-        let session = OpenCodeSession(configProvider: { probe })
+        let session = OpenCodeSession(configProvider: { probe }, sharesServerFile: false)
         let started = ContinuousClock.now
         var firstToken: Int?
         let result: TurnResult? = await withCheckedContinuation { continuation in

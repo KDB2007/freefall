@@ -168,6 +168,41 @@ final class OpenCodeTests: XCTestCase {
         XCTAssertEqual(ModelPreset.preset(id: "opencode"), preset)
     }
 
+    // MARK: OpenCode 2.x (HttpApi under /api)
+
+    private func v2line(_ type: String, _ data: [String: Any]) -> String {
+        let event: [String: Any] = ["id": "evt_1", "created": 1, "type": type, "data": data]
+        let raw = try! JSONSerialization.data(withJSONObject: event)
+        return "data: " + String(decoding: raw, as: UTF8.self)
+    }
+
+    func testV2ReaderTextUsageIdleAndErrors() {
+        var reader = OpenCodeV2TurnReader(sessionID: sid)
+        XCTAssertEqual(reader.read(line: v2line("session.text.delta", ["sessionID": sid, "delta": "open "])), [.text("open ")])
+        XCTAssertEqual(reader.read(line: v2line("session.step.ended", ["sessionID": sid, "finish": "stop",
+                                                                        "tokens": ["input": 10, "output": 2, "cache": ["read": 3]]])),
+                       [.usage(input: 10, output: 2, cacheRead: 3, finish: "stop")])
+        XCTAssertEqual(reader.read(line: v2line("session.execution.failed", ["sessionID": sid,
+                                                                              "error": ["_tag": "RateLimit", "message": "slow down"]])),
+                       [.failed("slow down")])
+        XCTAssertEqual(reader.read(line: v2line("session.execution.succeeded", ["sessionID": sid])), [.idle])
+        XCTAssertEqual(reader.read(line: v2line("session.execution.interrupted", ["sessionID": sid])), [.idle])
+        XCTAssertEqual(reader.read(line: v2line("permission.asked", ["sessionID": sid, "id": "per_1", "action": "bash"])),
+                       [.permissionAsked(requestID: "per_1", permission: "bash")])
+        // The session tracks `session.execution.started` itself to tell a fresh idle from an old one.
+        XCTAssertEqual(reader.read(line: v2line("session.execution.started", ["sessionID": sid])), [])
+        XCTAssertEqual(reader.read(line: v2line("session.text.delta", ["sessionID": "ses_other", "delta": "x"])), [])
+        XCTAssertEqual(reader.read(line: v2line("session.text.delta", ["sessionID": sid])), [], "no delta text")
+        XCTAssertEqual(reader.read(line: ": comment"), [])
+        XCTAssertEqual(reader.read(line: "data: not json"), [])
+    }
+
+    func testMajorVersionParsing() {
+        XCTAssertEqual(OpenCodeCLI.parseMajorVersion("opencode v2.5.1"), 2)
+        XCTAssertEqual(OpenCodeCLI.parseMajorVersion("opencode 1.18.0"), 1)
+        XCTAssertNil(OpenCodeCLI.parseMajorVersion("opencode unknown"))
+    }
+
     // MARK: DeepSeek tool-call markup
 
     func testToolCallMarkupIsTurnedIntoCommands() {

@@ -169,3 +169,74 @@ public struct OpenCodeTurnReader {
         return value as? Int
     }
 }
+
+/// A per-turn reader of one server's event stream, in either API generation.
+public protocol OpenCodeReading {
+    var sessionID: String { get }
+    mutating func read(line: String) -> [OpenCodeTurnSignal]
+}
+
+extension OpenCodeTurnReader: OpenCodeReading {}
+
+/// Reader for OpenCode 2.x's HttpApi event stream (GET /api/event): one JSON object per
+/// data: line, shaped {id, created, type, data: {...}}. The signals the session needs:
+/// - session.execution.started - the turn began (used by OpenCodeSession to tell a fresh idle
+///   from the idle of an earlier aborted run);
+/// - session.text.delta (data.delta) - visible reply text;
+/// - session.step.ended (data.finish, data.tokens) - usage for the step;
+/// - session.execution.succeeded / .interrupted - the turn is over (.idle);
+/// - session.execution.failed (data.error) - the turn failed;
+/// - permission.asked (data.id, data.action) - a tool is waiting for an answer.
+public struct OpenCodeV2TurnReader: OpenCodeReading {
+    public let sessionID: String
+
+    public init(sessionID: String) {
+        self.sessionID = sessionID
+    }
+
+    public mutating func read(line: String) -> [OpenCodeTurnSignal] {
+        let trimmed = line.trimmingCharacters(in: .whitespaces)
+        guard trimmed.hasPrefix("data:") else { return [] }
+        let json = trimmed.dropFirst(5).trimmingCharacters(in: .whitespaces)
+        guard let raw = json.data(using: .utf8),
+              let event = (try? JSONSerialization.jsonObject(with: raw)) as? [String: Any],
+              let type = event["type"] as? String,
+              let data = event["data"] as? [String: Any] else { return [] }
+        if let owner = data["sessionID"] as? String, owner != sessionID { return [] }
+
+        switch type {
+        case "session.text.delta":
+            guard let delta = data["delta"] as? String, !delta.isEmpty else { return [] }
+            return [.text(delta)]
+        case "session.step.ended":
+            let tokens = data["tokens"] as? [String: Any] ?? [:]
+            let cache = tokens["cache"] as? [String: Any] ?? [:]
+            return [.usage(input: Self.int(tokens["input"]), output: Self.int(tokens["output"]),
+                           cacheRead: Self.int(cache["read"]), finish: data["finish"] as? String)]
+        case "session.execution.succeeded", "session.execution.interrupted":
+            return [.idle]
+        case "session.execution.failed":
+            let error = data["error"] as? [String: Any] ?? [:]
+            return [.failed(Self.message(of: error))]
+        case "permission.asked":
+            guard let id = data["id"] as? String, !id.isEmpty else { return [] }
+            return [.permissionAsked(requestID: id, permission: data["action"] as? String ?? "a tool")]
+        default:
+            return []
+        }
+    }
+
+    /// The message of a v2 structured error ({message} or {_tag, message} shapes).
+    static func message(of error: [String: Any]) -> String {
+        if let message = error["message"] as? String, !message.isEmpty { return message }
+        if let nested = error["data"] as? [String: Any],
+           let message = nested["message"] as? String, !message.isEmpty { return message }
+        if let tag = error["_tag"] as? String, !tag.isEmpty { return tag }
+        return "OpenCode reported an error."
+    }
+
+    private static func int(_ value: Any?) -> Int? {
+        if let number = value as? NSNumber { return number.intValue }
+        return value as? Int
+    }
+}

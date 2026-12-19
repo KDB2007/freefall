@@ -48,6 +48,25 @@ public enum OpenCodeCLI {
         await Task.detached(priority: .userInitiated) { locate() }.value
     }
 
+    /// The major version of an OpenCode binary ("opencode v2.5.1" → 2), or nil if unknown.
+    /// Freefall speaks both APIs: 1.x classic routes (`--pure`) and 2.x HttpApi under `/api`
+    /// (which rejects `--pure` and reads its config from a file instead).
+    public static func majorVersion(of executable: String) async -> Int? {
+        let output = await Task.detached(priority: .userInitiated) {
+            ClaudeProcessRunner.run(executable, ["--version"], timeout: 10)
+        }.value
+        guard let output, !output.timedOut, output.status == 0 else { return nil }
+        return parseMajorVersion(output.stdout)
+    }
+
+    static func parseMajorVersion(_ text: String) -> Int? {
+        for token in text.split(whereSeparator: { !$0.isNumber && $0 != "." }) {
+            let head = token.split(separator: ".").first.map(String.init) ?? ""
+            if let major = Int(head) { return major }
+        }
+        return nil
+    }
+
     // MARK: Model ids
 
     /// "deepseek-v4.1-flash-free" → ("opencode", "deepseek-v4.1-flash-free");
@@ -212,14 +231,19 @@ final class OpenCodeServerProcess: @unchecked Sendable {
     let url: URL
     let password: String
     let agentPrompt: String
+    /// API generation of this server (1 = classic routes, 2 = HttpApi under /api).
+    let majorVersion: Int
     private let process: Process
-    private let pidFile: URL
+    /// The shared pid file, only for the app's own server. Helper sessions (the smoke test,
+    /// Settings' connection test, debug modes) pass nil so they never kill the app's server.
+    private let pidFile: URL?
     private let stderrTail = OSAllocatedUnfairLock(initialState: "")
 
-    private init(url: URL, password: String, agentPrompt: String, process: Process, pidFile: URL) {
+    private init(url: URL, password: String, agentPrompt: String, majorVersion: Int, process: Process, pidFile: URL?) {
         self.url = url
         self.password = password
         self.agentPrompt = agentPrompt
+        self.majorVersion = majorVersion
         self.process = process
         self.pidFile = pidFile
     }
@@ -230,18 +254,31 @@ final class OpenCodeServerProcess: @unchecked Sendable {
         "Basic " + Data("opencode:\(password)".utf8).base64EncodedString()
     }
 
-    static func launch(executable: String, agentPrompt: String, onExit: @escaping @Sendable (String) -> Void) async throws -> OpenCodeServerProcess {
+    static func launch(executable: String, majorVersion: Int = 1, agentPrompt: String,
+                       sharedPidFile: Bool = true,
+                       onExit: @escaping @Sendable (String) -> Void) async throws -> OpenCodeServerProcess {
         let support = OpenCodeCLI.supportDirectory()
         let workDir = support.appendingPathComponent("workdir", isDirectory: true)
         let configHome = support.appendingPathComponent("config", isDirectory: true)
-        let pidFile = support.appendingPathComponent("server.pid")
+        let pidFile: URL? = sharedPidFile ? support.appendingPathComponent("server.pid") : nil
         for dir in [workDir, configHome] { try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true) }
-        stopLeftover(pidFile: pidFile)
+        if majorVersion >= 2 {
+            // 2.x ignores OPENCODE_CONFIG_CONTENT agents; it reads the config file instead.
+            // Same agent definition, written into Freefall's own config folder.
+            let agentDir = configHome.appendingPathComponent("opencode", isDirectory: true)
+            try? FileManager.default.createDirectory(at: agentDir, withIntermediateDirectories: true)
+            try? OpenCodeCLI.configContent(agentPrompt: agentPrompt)
+                .write(to: agentDir.appendingPathComponent("opencode.json"), atomically: true, encoding: .utf8)
+        }
+        if let pidFile { stopLeftover(pidFile: pidFile) }
 
         let password = OpenCodeCLI.randomPassword()
         let process = Process()
         process.executableURL = URL(fileURLWithPath: executable)
-        process.arguments = ["serve", "--hostname", "127.0.0.1", "--port", "0", "--pure"]
+        // 2.x rejects 1.x-only flags (--pure); the rest of the launch is the same.
+        process.arguments = majorVersion >= 2
+            ? ["serve", "--hostname", "127.0.0.1", "--port", "0"]
+            : ["serve", "--hostname", "127.0.0.1", "--port", "0", "--pure"]
         process.currentDirectoryURL = workDir
         process.environment = OpenCodeCLI.environment(base: ProcessInfo.processInfo.environment, configHome: configHome,
                                                       password: password,
@@ -294,7 +331,9 @@ final class OpenCodeServerProcess: @unchecked Sendable {
                     resume(.failure(OpenCodeError.launchFailed(error.localizedDescription)))
                     return
                 }
-                try? "\(process.processIdentifier)".write(to: pidFile, atomically: true, encoding: .utf8)
+                if let pidFile {
+                    try? "\(process.processIdentifier)".write(to: pidFile, atomically: true, encoding: .utf8)
+                }
                 DispatchQueue.global().asyncAfter(deadline: .now() + 20) {
                     resume(.failure(OpenCodeError.launchFailed("it didn't report a port within 20 seconds")))
                 }
@@ -302,7 +341,7 @@ final class OpenCodeServerProcess: @unchecked Sendable {
         } onCancel: {
             resume(.failure(CancellationError()))
         }
-        let server = OpenCodeServerProcess(url: url, password: password, agentPrompt: agentPrompt, process: process, pidFile: pidFile)
+        let server = OpenCodeServerProcess(url: url, password: password, agentPrompt: agentPrompt, majorVersion: majorVersion, process: process, pidFile: pidFile)
         return server
     }
 
@@ -313,7 +352,7 @@ final class OpenCodeServerProcess: @unchecked Sendable {
         DispatchQueue.global().asyncAfter(deadline: .now() + 2) { [process] in
             if process.isRunning { kill(pid, SIGKILL) }
         }
-        try? FileManager.default.removeItem(at: pidFile)
+        if let pidFile { try? FileManager.default.removeItem(at: pidFile) }
     }
 
     /// Stops a server a previous Freefall run left behind (crash, force quit), if the pid still is one.
