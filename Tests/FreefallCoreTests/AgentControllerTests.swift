@@ -12,6 +12,7 @@ final class AgentControllerTests: XCTestCase {
     private var settings = AgentSettings(screenshotPolicy: .auto, settleDelayMs: 0, sparseElementThreshold: 5, instantCommands: false)
     private var controller: AgentController!
     private var phaseChanges: [AgentPhase] = []
+    private var prefetchLog: [String] = []
 
     override func setUp() async throws {
         session = MockSession()
@@ -19,9 +20,11 @@ final class AgentControllerTests: XCTestCase {
         executor = MockExecutor()
         ui = MockUI()
         phaseChanges = []
+        prefetchLog = []
         controller = AgentController(session: session, perception: perception, executor: executor, ui: ui,
                                      settings: { [unowned self] in self.settings })
         controller.onPhaseChange = { [unowned self] in self.phaseChanges.append($0) }
+        controller.onPrefetchLog = { [unowned self] in self.prefetchLog.append($0) }
         // Short looks again, so an unchanged screen doesn't cost the suite a second per step.
         controller.settleRechecks = [.milliseconds(5), .milliseconds(10)]
         controller.settleQuiet = .milliseconds(5)
@@ -39,6 +42,31 @@ final class AgentControllerTests: XCTestCase {
     private func startTask(_ text: String = "open safari") async {
         controller.submit(text, source: .typed)
         await waitUntil("first message") { session.sent.count == 1 }
+    }
+
+    // MARK: Per-app confirmation policy
+
+    func testTrustedAppPolicySkipsGateForThatApp() async {
+        settings.confirmationPolicy = ["com.trusted": .never]
+        perception.labels[1] = "Send"
+        controller.frontmostBundleID = { "com.trusted" }
+        await startTask()
+        session.reply("click #1\n")
+        await waitUntil("click performed") { self.executor.performed.contains(self.click(1)) }
+        XCTAssertTrue(ui.questions.isEmpty, "a trusted app skips the gate's own prompt")
+    }
+
+    func testTrustedAppPolicyDoesNotFollowOpenToAnotherApp() async {
+        settings.confirmationPolicy = ["com.trusted": .never]
+        perception.appName = "Trusted"
+        perception.labels[1] = "Send"
+        controller.frontmostBundleID = { "com.trusted" }
+        controller.bundleIDForOpenTarget = { $0 == "Safari" ? "com.apple.Safari" : nil }
+        await startTask()
+        session.reply("open \"Safari\"\nclick #1\n")
+        await waitUntil("confirmation asked") { self.ui.questions.contains { $0.contains("Send") } }
+        XCTAssertTrue(ui.questions.contains { $0.contains("Send") },
+                      "the opened app's policy applies, not the previous app's trust")
     }
 
     // MARK: The loop
@@ -1358,6 +1386,222 @@ final class AgentControllerTests: XCTestCase {
         controller.submit("next", source: .typed)
         XCTAssertEqual(session.restarts, 1)
         await waitUntil { session.sent.count == 2 }
+    }
+
+    // MARK: Observation prefetch
+
+    /// Waits for a prefetch started by `prefetchForSpeech()` to finish capturing.
+    private func waitForPrefetch() async {
+        await waitUntil("prefetched observation") { controller.prefetchedObservation != nil }
+    }
+
+    func testPrefetchedObservationIsReusedWhenATaskStartsSoon() async {
+        perception.windowTitleForCall = { "Shot \($0)" }
+        controller.prefetchForSpeech()
+        await waitForPrefetch()
+        XCTAssertEqual(perception.calls, [false], "the prefetch is an AX walk only, no screenshot")
+        XCTAssertNil(controller.prefetchedObservation?.observation.screenshotJPEG)
+
+        controller.submit("where is send?", source: .voice)
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertEqual(perception.calls, [false], "the task reused the prefetch instead of observing again")
+        XCTAssertTrue(session.sentTexts[0].contains("Shot 1"), "the task got the prefetched observation")
+        XCTAssertNil(session.sent[0].image)
+        XCTAssertNil(controller.prefetchedObservation, "a prefetch is consumed once")
+        XCTAssertEqual(prefetchLog.count, 1)
+        XCTAssertTrue(prefetchLog[0].hasPrefix("prefetch: hit (captured "), prefetchLog[0])
+    }
+
+    func testStalePrefetchedObservationFallsBackToAFreshObservation() async {
+        perception.windowTitleForCall = { "Shot \($0)" }
+        controller.prefetchForSpeech()
+        await waitForPrefetch()
+        controller.prefetchedObservation?.capturedAt = Date(timeIntervalSinceNow: -3)
+
+        controller.submit("where is send?", source: .voice)
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertEqual(perception.calls.count, 2, "the stale prefetch was dropped and the task observed afresh")
+        XCTAssertTrue(session.sentTexts[0].contains("Shot 2"))
+        XCTAssertEqual(prefetchLog, ["prefetch: miss (stale)"])
+    }
+
+    func testPrefetchIsDroppedWhenTheFrontmostAppChanges() async {
+        controller.frontmostBundleID = { "com.apple.Safari" }
+        controller.prefetchForSpeech()
+        await waitForPrefetch()
+        controller.frontmostBundleID = { "com.apple.mail" }
+
+        controller.submit("where is send?", source: .voice)
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertEqual(perception.calls.count, 2, "the app changed: the task observed afresh")
+        XCTAssertEqual(prefetchLog, ["prefetch: miss (app changed)"])
+    }
+
+    func testPrefetchIsDroppedWhenTheGenerationChanged() {
+        let observation = ScreenObservation(appName: "TestApp", canvas: .unknown, elements: (0..<20).map {
+            UIElementInfo(id: $0, role: "AXButton", label: "", frame: .zero)
+        })
+        let now = Date()
+        let prefetched = AgentController.PrefetchedObservation(observation: observation, bundleID: "com.apple.Safari",
+                                                               capturedAt: now.addingTimeInterval(-0.5), generation: 3)
+        let base = AgentSettings(screenshotPolicy: .auto, sparseElementThreshold: 5)
+        func decide(isBusy: Bool = false, generation: Int = 3, bundleID: String? = "com.apple.Safari",
+                    age: TimeInterval = 0.5, settings candidate: AgentSettings? = nil) -> AgentController.PrefetchOutcome {
+            var candidatePrefetch = prefetched
+            candidatePrefetch.capturedAt = now.addingTimeInterval(-age)
+            return AgentController.prefetchOutcome(for: candidatePrefetch, now: now, maxAge: 2.5, isBusy: isBusy,
+                                                   generation: generation, frontmostBundleID: bundleID,
+                                                   settings: candidate ?? base)
+        }
+        if case let .hit(age) = decide() {
+            XCTAssertEqual(age, 0.5, accuracy: 0.01)
+        } else {
+            XCTFail("a fresh prefetch of the same app should hit")
+        }
+        XCTAssertEqual(decide(isBusy: true), .miss(.busy))
+        XCTAssertEqual(decide(generation: 4), .miss(.generationChanged), "a steer or stop happened in between")
+        XCTAssertEqual(decide(age: 3), .miss(.stale))
+        XCTAssertEqual(decide(bundleID: "com.apple.mail"), .miss(.appChanged))
+        XCTAssertEqual(decide(bundleID: nil), .miss(.appChanged))
+        var always = base
+        always.screenshotPolicy = .always
+        XCTAssertEqual(decide(settings: always), .miss(.screenshotNeeded), "the normal look would carry a screenshot")
+        var never = base
+        never.screenshotPolicy = .never
+        if case .hit = decide(settings: never) {} else {
+            XCTFail("with screenshots off the AX-only prefetch is equivalent")
+        }
+    }
+
+    func testPrefetchDoesNotChangeWhatTheModelSeesWithScreenshots() async {
+        // `.always`: the normal first look takes a screenshot, so the AX-only prefetch is not reused.
+        settings.screenshotPolicy = .always
+        controller.prefetchForSpeech()
+        await waitForPrefetch()
+        controller.submit("what's on screen?", source: .voice)
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertEqual(perception.calls, [false, true])
+        XCTAssertNotNil(session.sent[0].image)
+        XCTAssertEqual(prefetchLog, ["prefetch: miss (screenshot needed)"])
+        session.reply("say \"done\"")
+        await waitUntil { controller.phase == .idle }
+
+        // `.never`: no screenshot either way, so the prefetch is reused.
+        settings.screenshotPolicy = .never
+        let callsBefore = perception.calls.count
+        controller.prefetchForSpeech()
+        await waitUntil { controller.prefetchedObservation != nil }
+        controller.submit("thanks", source: .voice)
+        await waitUntil { session.sent.count == 2 }
+        XCTAssertEqual(perception.calls.count, callsBefore + 1, "reused, no second observation")
+        XCTAssertNil(session.sent[1].image)
+        XCTAssertTrue(prefetchLog.last?.hasPrefix("prefetch: hit") == true, prefetchLog.last ?? "nil")
+    }
+
+    func testPrefetchDoesNothingWhileBusy() async {
+        await startTask()
+        let callsBefore = perception.calls.count
+        controller.prefetchForSpeech()
+        await settle()
+        XCTAssertEqual(perception.calls.count, callsBefore, "no speculative observation while a task is running")
+        XCTAssertNil(controller.prefetchedObservation)
+        XCTAssertNil(controller.prefetchTask)
+        session.reply("done")
+        await waitUntil { controller.phase == .idle }
+    }
+
+    func testPrefetchDoesNothingInSecureInput() async {
+        controller.secureInputEnabled = { true }
+        controller.prefetchForSpeech()
+        await settle()
+        XCTAssertTrue(perception.calls.isEmpty)
+        XCTAssertNil(controller.prefetchedObservation)
+        XCTAssertTrue(prefetchLog.isEmpty)
+    }
+
+    func testPrefetchIsDiscardedOnStop() async {
+        controller.prefetchForSpeech()
+        await waitForPrefetch()
+        controller.stop()
+        XCTAssertNil(controller.prefetchedObservation, "a stop drops the prefetch")
+        XCTAssertNil(controller.prefetchTask)
+
+        controller.submit("where is send?", source: .voice)
+        await waitUntil { session.sent.count == 1 }
+        XCTAssertEqual(perception.calls.count, 2, "the next task observes afresh")
+        XCTAssertTrue(prefetchLog.isEmpty, "a discarded prefetch is not consumed")
+    }
+
+    func testAnInFlightPrefetchDoesNotDelayTheTask() async {
+        perception.holdNext = true
+        controller.prefetchForSpeech()
+        await waitUntil("prefetch in flight") { perception.isHolding }
+        XCTAssertNotNil(controller.prefetchTask)
+
+        controller.submit("where is send?", source: .voice)
+        await waitUntil("task sent without waiting") { session.sent.count == 1 }
+        XCTAssertEqual(prefetchLog, ["prefetch: miss (in flight)"])
+        XCTAssertEqual(perception.calls.count, 2, "the cancelled capture and the task's own observation")
+
+        perception.release()
+        await waitUntil("cancelled capture returns") { perception.cancelledCalls == 1 }
+        await settle()
+        XCTAssertNil(controller.prefetchedObservation, "the abandoned capture never publishes its result")
+        session.reply("say \"hello\"")
+        await waitUntil { controller.phase == .idle }
+    }
+
+    // MARK: Conversation-mode budget
+
+    func testConversationModeGetsALargerTokenBudget() async {
+        settings.conversationMode = true
+        await startTask()
+        let medium = TurnResult(isError: false, subtype: "success", cacheReadTokens: 60_000)
+        session.reply("say \"hi\"", result: medium)
+        await waitUntil { controller.phase == .idle }
+        controller.submit("follow up", source: .voice)
+        XCTAssertEqual(session.restarts, 0, "60k is past the default 50k but inside conversation mode's 90k")
+        await waitUntil { session.sent.count == 2 }
+
+        let large = TurnResult(isError: false, subtype: "success", cacheReadTokens: 95_000)
+        session.reply("say \"hi\"", result: large)
+        await waitUntil { controller.phase == .idle }
+        controller.submit("next", source: .voice)
+        XCTAssertEqual(session.restarts, 1, "past conversation mode's 90k the conversation starts fresh")
+        await waitUntil { session.sent.count == 3 }
+    }
+
+    func testConversationModeAllowsMoreTurnsBeforeRestarting() async {
+        settings.conversationMode = true
+        for i in 0...AgentController.conversationModeMaxTurns {
+            controller.submit("question \(i)", source: .voice)
+            await waitUntil { session.sent.count == i + 1 }
+            session.reply("say \"answer\"")
+            await waitUntil { controller.phase == .idle }
+        }
+        XCTAssertEqual(session.restarts, 0, "conversation mode allows more than the default 20 turns")
+        controller.submit("one more", source: .voice)
+        XCTAssertEqual(session.restarts, 1)
+        await waitUntil { session.sent.count == AgentController.conversationModeMaxTurns + 2 }
+    }
+
+    func testConversationModeKeepsTheHardCeilingAfterStepLimit() async {
+        settings.conversationMode = true
+        settings.maxStepsPerTask = 0
+        let big = TurnResult(isError: false, subtype: "success", cacheReadTokens: 80_000)
+        await startTask()
+        session.reply("click #1\n", result: big)
+        await waitUntil { controller.phase == .idle }
+        controller.submit("keep going", source: .voice)
+        XCTAssertEqual(session.restarts, 0, "conversation mode keeps the history up to the hard ceiling")
+        await waitUntil { session.sent.count == 2 }
+
+        let over = TurnResult(isError: false, subtype: "success", cacheReadTokens: 160_000)
+        session.reply("click #1\n", result: over)
+        await waitUntil { controller.phase == .idle }
+        controller.submit("keep going again", source: .voice)
+        XCTAssertEqual(session.restarts, 1, "the absolute ceiling still restarts the conversation")
+        await waitUntil { session.sent.count == 3 }
     }
 }
 

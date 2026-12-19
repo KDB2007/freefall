@@ -73,6 +73,62 @@ public final class AgentController: ActionExecutorDelegate {
     /// The last instant scroll, so "again" can repeat it.
     private var lastInstantScroll: (at: Date, dy: Int)?
 
+    // MARK: Observation prefetch
+    //
+    // While the user is still speaking, a speculative AX walk can start before the utterance is
+    // committed. It is used only if the resulting task starts moments later, on the same app, for
+    // the same generation, and with no screenshot expected — otherwise it is dropped and the task
+    // observes as it always did. See `prefetchForSpeech()`.
+
+    /// A screen observation captured speculatively during speech.
+    struct PrefetchedObservation {
+        var observation: ScreenObservation
+        /// The frontmost app when the capture started (compared again when it is consumed).
+        var bundleID: String?
+        var capturedAt: Date
+        /// The task generation the capture belongs to: a stop, steer or takeover changes it.
+        var generation: Int
+    }
+
+    /// Why a prefetched observation was not used for a task.
+    enum PrefetchMissReason: String, Equatable {
+        case busy
+        case stale
+        case appChanged = "app changed"
+        case generationChanged = "generation changed"
+        case screenshotNeeded = "screenshot needed"
+    }
+
+    enum PrefetchOutcome: Equatable {
+        case hit(age: TimeInterval)
+        case miss(PrefetchMissReason)
+    }
+
+    /// How long a prefetched observation stays usable (measured from the end of the capture).
+    var prefetchMaxAge: TimeInterval = 2.5
+    /// The most recent completed prefetch, until it is consumed or discarded.
+    var prefetchedObservation: PrefetchedObservation?
+    /// The in-flight prefetch (one at a time).
+    var prefetchTask: Task<Void, Never>?
+    /// Identifies the current prefetch so an abandoned capture can never publish its result.
+    private var prefetchSequence = 0
+    /// Receives one line per prefetched observation considered at task start, for the activity log.
+    public var onPrefetchLog: ((String) -> Void)?
+    /// Receives one summary line per task with the timings for tuning, for the activity log.
+    public var onTurnLog: ((String) -> Void)?
+
+    /// Timings for the current task, from submission to finish.
+    private struct TaskTiming {
+        let submittedAt: ContinuousClock.Instant
+        /// Submit → first observation ready (sent to the model).
+        var perceiveMs: Int?
+        /// Observation sent → first model output of the task.
+        var modelMs: Int?
+        /// Submit → first action started executing.
+        var firstActionAt: ContinuousClock.Instant?
+    }
+    private var taskTiming: TaskTiming?
+
     // MARK: CLI turn bookkeeping
     //
     // The CLI handles messages strictly in order, so stream events always belong to the oldest turn
@@ -95,7 +151,8 @@ public final class AgentController: ActionExecutorDelegate {
     /// Size of the conversation after the latest turn, from the CLI's usage report (0 if unknown).
     private var contextTokens = 0
     /// The last task stopped at the step limit, so the next one is probably "keep going".
-    private var lastTaskHitStepLimit = false
+    /// Readable by the app layer as routing evidence; reset when the next task launches.
+    public private(set) var lastTaskHitStepLimit = false
     private var lastActivity: Date?
     /// Launch-relevant settings changed while busy; restart before the next task.
     private var needsRestart = false
@@ -107,8 +164,12 @@ public final class AgentController: ActionExecutorDelegate {
     /// down the first token. A new task starts a fresh conversation past these limits.
     static let maxConversationTurns = 20
     static let maxConversationTokens = 50_000
+    /// Conversation mode keeps the microphone open for follow-ups, so a spoken thread gets a larger
+    /// (still bounded) history before it is cut off mid-conversation.
+    static let conversationModeMaxTurns = 40
+    static let conversationModeMaxTokens = 90_000
     /// Even "keep going" after the step limit starts afresh past this, well before the context
-    /// window fills up and the CLI has to compact it.
+    /// window fills up and the CLI has to compact it. Absolute ceiling in every mode.
     static let hardConversationTokens = 150_000
     /// How long a steer waits for the interrupted turn's `result` before it is sent anyway.
     var steerResultTimeout: Duration = .milliseconds(1500)
@@ -130,6 +191,13 @@ public final class AgentController: ActionExecutorDelegate {
     /// Whether Freefall itself is the frontmost app (after Settings, say): instant key shortcuts would land
     /// in its own windows, so those requests go to the model. The app sets it.
     public var frontmostIsSelf: @MainActor () -> Bool = { false }
+    /// Resolves an `open` target (an app name) to its bundle id, for the per-app confirmation
+    /// policy. The app sets it; tests replace it. nil means the opened app is unknown, so the
+    /// screen app's policy is not applied.
+    public var bundleIDForOpenTarget: @MainActor (String) -> String? = { _ in nil }
+    /// Whether secure keyboard entry is on (password fields, login windows). The prefetch backs off
+    /// while the user may be typing a secret. The app sets it; tests replace it.
+    public var secureInputEnabled: @MainActor () -> Bool = { false }
     /// Finds the CLI off the main thread, login shell included, so the session's next launch finds
     /// it in the cache (`ClaudeCLI.makeLaunchConfig` never asks a login shell on the main thread).
     /// Returns whether it was found. Tests replace it.
@@ -151,6 +219,88 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     // MARK: Public API
+
+    /// Speculatively observes the screen while the user is still speaking, so a voice task that
+    /// starts moments later can reuse the observation instead of paying for the AX walk after the
+    /// utterance is committed. No-op while busy, while secure input is on, when the microphone
+    /// isn't listening (the caller only invokes this from speech partials), or when a capture is
+    /// already in flight or a fresh one is held. AX tree only: never a screenshot.
+    public func prefetchForSpeech() {
+        guard !phase.isBusy, !secureInputEnabled() else { return }
+        guard prefetchTask == nil else { return }
+        let now = Date()
+        let bundle = frontmostBundleID()
+        if let existing = prefetchedObservation, existing.generation == generation,
+           now.timeIntervalSince(existing.capturedAt) < prefetchMaxAge, existing.bundleID == bundle {
+            return // Already have a fresh observation of this app.
+        }
+        discardPrefetch()
+        let seq = prefetchSequence
+        let gen = generation
+        prefetchTask = Task { [weak self] in
+            guard let self else { return }
+            var observation = await self.perception.observe(includeScreenshot: false)
+            guard seq == self.prefetchSequence else { return }
+            self.prefetchTask = nil
+            guard !Task.isCancelled, gen == self.generation, !self.phase.isBusy else { return }
+            observation.screenshotJPEG = nil // AX walk only: never carry pixels the task wouldn't have asked for.
+            self.prefetchedObservation = PrefetchedObservation(observation: observation, bundleID: bundle,
+                                                                capturedAt: Date(), generation: gen)
+        }
+    }
+
+    /// Drops any in-flight or completed prefetch (a stop, steer, takeover, task end or task start).
+    private func discardPrefetch() {
+        prefetchSequence += 1
+        prefetchTask?.cancel()
+        prefetchTask = nil
+        prefetchedObservation = nil
+    }
+
+    /// Whether a prefetched observation may be used for a task starting now. Pure, for testing.
+    static func prefetchOutcome(for prefetched: PrefetchedObservation, now: Date, maxAge: TimeInterval,
+                                isBusy: Bool, generation: Int, frontmostBundleID: String?,
+                                settings: AgentSettings) -> PrefetchOutcome {
+        if isBusy { return .miss(.busy) }
+        if prefetched.generation != generation { return .miss(.generationChanged) }
+        let age = max(0, now.timeIntervalSince(prefetched.capturedAt))
+        if age > maxAge { return .miss(.stale) }
+        if prefetched.bundleID != frontmostBundleID { return .miss(.appChanged) }
+        // The prefetch never captures a screenshot. Reuse it only when the normal first look
+        // wouldn't have carried one either, so the model sees exactly what it otherwise would.
+        if needsScreenshot(policy: settings.screenshotPolicy, modelAsked: false,
+                           observation: prefetched.observation, sparseThreshold: settings.sparseElementThreshold) {
+            return .miss(.screenshotNeeded)
+        }
+        return .hit(age: age)
+    }
+
+    /// Consumes the prefetched observation if it is still valid for a task starting now, logging
+    /// the outcome. nil means the task observes the screen the usual way.
+    private func consumePrefetchedObservation(for current: AgentSettings) -> ScreenObservation? {
+        if prefetchTask != nil {
+            // A capture still running: never wait for it (that could make the task slower).
+            discardPrefetch()
+            onPrefetchLog?("prefetch: miss (in flight)")
+            return nil
+        }
+        guard let prefetched = prefetchedObservation else { return nil }
+        prefetchedObservation = nil
+        let now = Date()
+        let outcome = Self.prefetchOutcome(for: prefetched, now: now, maxAge: prefetchMaxAge,
+                                           isBusy: phase.isBusy, generation: generation,
+                                           frontmostBundleID: frontmostBundleID(), settings: current)
+        switch outcome {
+        case let .hit(age):
+            onPrefetchLog?(String(format: "prefetch: hit (captured %.1fs ago)", age))
+            var observation = prefetched.observation
+            observation.screenshotJPEG = nil
+            return observation
+        case let .miss(reason):
+            onPrefetchLog?("prefetch: miss (\(reason.rawValue))")
+            return nil
+        }
+    }
 
     /// Spawns the CLI ahead of the first task (costs no tokens).
     public func prewarm() {
@@ -186,6 +336,7 @@ public final class AgentController: ActionExecutorDelegate {
     public func stop() {
         generation += 1
         cancelLook()
+        discardPrefetch()
         executor.cancelAll()
         // Results and skip notes of the stopped batch must not reach the next task's first screen.
         _ = executor.takeFeedback()
@@ -201,6 +352,8 @@ public final class AgentController: ActionExecutorDelegate {
         }
         phase = .idle
         ui.agentActivity(nil)
+        ui.agentTaskFinished(successfully: false)
+        logTurnTiming()
     }
 
     /// Stops and continues with a fresh CLI process (pre-warmed when possible).
@@ -227,6 +380,7 @@ public final class AgentController: ActionExecutorDelegate {
         guard phase.isBusy, phase != .paused, phase != .confirming else { return }
         generation += 1
         cancelLook()
+        discardPrefetch()
         executor.cancelAll()
         executor.isPaused = true
         batchFailure = nil
@@ -292,6 +446,10 @@ public final class AgentController: ActionExecutorDelegate {
     // MARK: ActionExecutorDelegate
 
     public func executorWillPerform(_ action: Action, description: String) {
+        if var timing = taskTiming, timing.firstActionAt == nil {
+            timing.firstActionAt = ContinuousClock.now
+            taskTiming = timing
+        }
         ui.agentActivity(description)
     }
 
@@ -335,9 +493,39 @@ public final class AgentController: ActionExecutorDelegate {
 
     /// Runs a request the instant-command grammar understood, without a model turn. If any command fails
     /// (an app name that isn't installed, say), the request goes to the model with that feedback.
+    /// Per-app confirmation policy (Settings): the app being acted on is trusted, so Freefall's
+    /// own RiskGate prompts are skipped there. Model-written confirms and the executor's
+    /// hard gates (passwords, destructive shortcuts) are never suppressed.
+    /// `openedApp` is the target of an `open` earlier in the same batch: later commands go to
+    /// that app, not the app on `screenForGate`, so its policy applies instead.
+    private func confirmationSuppressed(openedApp: String? = nil) -> Bool {
+        let bundle: String?
+        if let openedApp {
+            if let target = bundleIDForOpenTarget(openedApp) {
+                bundle = target
+            } else if Self.normalizedAppName(openedApp) == Self.normalizedAppName(screenForGate?.appName ?? "") {
+                bundle = screenForGate?.bundleID ?? frontmostBundleID()
+            } else {
+                // An app we can't identify: never lend the previous app's trust to it.
+                return false
+            }
+        } else {
+            bundle = screenForGate?.bundleID ?? frontmostBundleID()
+        }
+        guard let bundle else { return false }
+        return settings().confirmationPolicy[bundle] == .never
+    }
+
+    private static func normalizedAppName(_ name: String) -> String {
+        var n = name.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if n.hasSuffix(".app") { n.removeLast(4) }
+        return n
+    }
+
     private func runInstant(_ actions: [Action], instruction: String) {
         generation += 1
         cancelLook()
+        discardPrefetch()
         let gen = generation
         resetProgressTracking()
         clearSteer()
@@ -349,7 +537,8 @@ public final class AgentController: ActionExecutorDelegate {
         ui.agentTaskStarted(instruction)
         phase = .acting
         for action in actions {
-            if let question = RiskGate.question(for: action, screen: screenForGate, openedApp: nil) {
+            if let question = RiskGate.question(for: action, screen: screenForGate, openedApp: nil),
+               !confirmationSuppressed() {
                 executor.enqueue(.confirm(question))
             }
             executor.enqueue(action)
@@ -373,13 +562,20 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     private func startTask(_ instruction: String, allowInstant: Bool = true) {
-        if allowInstant, settings().instantCommands,
+        if taskTiming == nil {
+            taskTiming = TaskTiming(submittedAt: ContinuousClock.now)
+        }
+        let current = settings()
+        if allowInstant, current.instantCommands,
            let actions = InstantCommands.actions(for: instruction, frontmostBundleID: frontmostBundleID(),
                                                  frontIsSelf: frontmostIsSelf(), lastScroll: lastInstantScroll) {
             runInstant(actions, instruction: instruction)
             return
         }
         lastInstantScroll = nil // "again" after a model task is not about the old scroll.
+        // Reuse the observation taken while the user was still speaking, if it is still valid for
+        // this task; otherwise observe after the task starts exactly as before.
+        let prefetched = consumePrefetchedObservation(for: current)
         generation += 1
         cancelLook()
         let gen = generation
@@ -395,7 +591,7 @@ public final class AgentController: ActionExecutorDelegate {
 
         phase = session.isRunning ? .thinking : .starting
         do {
-            try launchForTask(settings())
+            try launchForTask(current)
         } catch ClaudeSessionError.cliNotFound {
             // Not at any of the usual install locations. A login shell may know where it is, but that
             // lookup never runs on the main thread: the first message goes out once it's done.
@@ -411,7 +607,9 @@ public final class AgentController: ActionExecutorDelegate {
             ignoredTurns = outstandingTurns
             session.interrupt()
         }
-        lookTask = Task { [weak self] in await self?.observeAndSend(.task, wantScreenshot: false, generation: gen) }
+        lookTask = Task { [weak self] in
+            await self?.observeAndSend(.task, wantScreenshot: false, generation: gen, firstObservation: prefetched)
+        }
     }
 
     /// Launches the CLI for a new task, or restarts it for a fresh conversation when the current one
@@ -421,7 +619,7 @@ public final class AgentController: ActionExecutorDelegate {
         let wasRunning = session.isRunning
         let stale = lastActivity.map { Date().timeIntervalSince($0) > Self.staleConversationInterval } ?? false
         let launchedDifferently = launchSettings.map { !Self.sameLaunchSettings($0, current) } ?? false
-        if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong) {
+        if wasRunning && (needsRestart || stale || launchedDifferently || conversationIsTooLong(current)) {
             try session.restart(config: nil)
             resetConversation()
         } else {
@@ -434,12 +632,15 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     /// Checked between tasks, where switching to a fresh (pre-warmed) process costs nothing.
-    private var conversationIsTooLong: Bool {
+    /// Conversation mode gets a larger budget for follow-ups so a spoken thread isn't cut off.
+    private func conversationIsTooLong(_ current: AgentSettings) -> Bool {
         if lastTaskHitStepLimit {
             // "keep going" needs the history: start over only before the context would overflow.
             return contextTokens > Self.hardConversationTokens
         }
-        return conversationTurns > Self.maxConversationTurns || contextTokens > Self.maxConversationTokens
+        let maxTurns = current.conversationMode ? Self.conversationModeMaxTurns : Self.maxConversationTurns
+        let maxTokens = current.conversationMode ? Self.conversationModeMaxTokens : Self.maxConversationTokens
+        return conversationTurns > maxTurns || contextTokens > maxTokens
     }
 
     /// Looks for the CLI off the main thread (the login-shell lookup can take seconds), then launches
@@ -530,6 +731,7 @@ public final class AgentController: ActionExecutorDelegate {
 
     private func steer(_ instruction: String) {
         cancelLook()
+        discardPrefetch()
         executor.cancelAll()
         if phase == .paused { executor.isPaused = false }
         phaseBeforeConfirm = nil
@@ -612,11 +814,18 @@ public final class AgentController: ActionExecutorDelegate {
     /// Observes and sends `outgoing`. With `settle`, a continuation looks again while the screen still
     /// matches the one its batch acted on (see `SettleTracker`), so a slow app isn't reported as unchanged.
     private func observeAndSend(_ outgoing: Outgoing, wantScreenshot: Bool, generation gen: Int,
-                                settle: (plan: SettleTracker.Plan, batchEnded: ContinuousClock.Instant)? = nil) async {
+                                settle: (plan: SettleTracker.Plan, batchEnded: ContinuousClock.Instant)? = nil,
+                                firstObservation: ScreenObservation? = nil) async {
         let current = settings()
         let clock = ContinuousClock()
         let started = clock.now
-        guard var observation = await observeOnce(current, modelAsked: wantScreenshot, generation: gen) else { return }
+        let observed: ScreenObservation?
+        if let firstObservation {
+            observed = firstObservation
+        } else {
+            observed = await observeOnce(current, modelAsked: wantScreenshot, generation: gen)
+        }
+        guard var observation = observed, gen == generation else { return }
         var readStarted = started
         var settleMs: Int?
         if let settle, case .continuation = outgoing, !pendingBatch.isEmpty {
@@ -750,6 +959,11 @@ public final class AgentController: ActionExecutorDelegate {
             text = TurnMessage.formatReminder(observation: screen, problems: problems)
         }
 
+        let sentAt = ContinuousClock.now
+        if var timing = taskTiming, timing.perceiveMs == nil {
+            timing.perceiveMs = Self.milliseconds(timing.submittedAt.duration(to: sentAt))
+            taskTiming = timing
+        }
         do {
             try session.send(text: text, imageJPEG: observation.screenshotJPEG, priority: nil)
         } catch {
@@ -766,7 +980,7 @@ public final class AgentController: ActionExecutorDelegate {
         case .continuation, .formatReminder: break
         }
         parser.reset()
-        turn = TurnState(sentAt: ContinuousClock.now, perceptionMs: perceptionMs, settleMs: settleMs)
+        turn = TurnState(sentAt: sentAt, perceptionMs: perceptionMs, settleMs: settleMs)
         batchFailure = nil // `takeFeedback()` above also ended the executor's dropping.
         outstandingTurns += 1
         conversationTurns += 1
@@ -872,7 +1086,13 @@ public final class AgentController: ActionExecutorDelegate {
     }
 
     private func noteFirstToken() {
-        if turn.firstTokenMs == nil { turn.firstTokenMs = Self.elapsedMilliseconds(since: turn.sentAt) }
+        if turn.firstTokenMs == nil {
+            turn.firstTokenMs = Self.elapsedMilliseconds(since: turn.sentAt)
+            if var timing = taskTiming, timing.modelMs == nil {
+                timing.modelMs = turn.firstTokenMs
+                taskTiming = timing
+            }
+        }
     }
 
     private func process(_ results: [ParseResult]) {
@@ -941,6 +1161,7 @@ public final class AgentController: ActionExecutorDelegate {
         // The prompt asks for `confirm` right before anything outward-facing or destructive; when the
         // model left it out, or its confirm names something else, ask the user anyway.
         if let question = RiskGate.riskQuestion(for: action, screen: screenForGate, openedApp: turn.openedApp),
+           !confirmationSuppressed(openedApp: turn.openedApp),
            !(turn.lastConfirm.map { RiskGate.covers($0, question) } ?? false) {
             executor.enqueue(.confirm(question.text))
         }
@@ -1155,9 +1376,28 @@ public final class AgentController: ActionExecutorDelegate {
     /// "keep going" continues the same work).
     private func finishTask(keepFeedback: Bool = false) {
         if !keepFeedback { _ = executor.takeFeedback() }
+        discardPrefetch()
         executor.isPaused = false
         phase = .idle
         ui.agentActivity(nil)
+        // The step-limit pause (keepFeedback) is not an ending: the task may continue.
+        if !keepFeedback { ui.agentTaskFinished(successfully: true) }
+        logTurnTiming()
+    }
+
+    /// Emits the one summary line for the task that just ended (if one was running).
+    private func logTurnTiming() {
+        guard let timing = taskTiming else { return }
+        taskTiming = nil
+        let totalMs = Self.milliseconds(timing.submittedAt.duration(to: ContinuousClock.now))
+        let firstActionMs = timing.firstActionAt.map { Self.milliseconds(timing.submittedAt.duration(to: $0)) }
+        onTurnLog?("turn: perceive=\(Self.secondsText(timing.perceiveMs)) model=\(Self.secondsText(timing.modelMs)) "
+            + "first-action=\(Self.secondsText(firstActionMs)) total=\(Self.secondsText(totalMs))")
+    }
+
+    private static func secondsText(_ ms: Int?) -> String {
+        guard let ms else { return "-" }
+        return String(format: "%.2f", Double(ms) / 1000)
     }
 
     // MARK: Failures
@@ -1199,6 +1439,7 @@ public final class AgentController: ActionExecutorDelegate {
     private func endTaskWithError(_ message: String) {
         generation += 1
         cancelLook()
+        discardPrefetch()
         executor.cancelAll()
         _ = executor.takeFeedback()
         executor.isPaused = false
@@ -1209,6 +1450,8 @@ public final class AgentController: ActionExecutorDelegate {
         ui.agentError(message)
         phase = .error(message)
         ui.agentActivity(nil)
+        ui.agentTaskFinished(successfully: false)
+        logTurnTiming()
     }
 
     private func sessionTerminated(_ stderrTail: String?) {
@@ -1227,6 +1470,7 @@ public final class AgentController: ActionExecutorDelegate {
     /// Forget the turn counters of the previous CLI process (after a restart or exit). Callers only
     /// do this while no task is mid-flight (it is ending, or a new one is starting).
     private func resetConversation() {
+        discardPrefetch()
         conversationTurns = 0
         contextTokens = 0
         lastTaskHitStepLimit = false
