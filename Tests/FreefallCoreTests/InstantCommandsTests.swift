@@ -11,6 +11,31 @@ final class InstantCommandsTests: XCTestCase {
         XCTAssertEqual(InstantCommands.actions(for: "open https://example.com/a?b=1"), [.open("https://example.com/a?b=1")])
     }
 
+    func testCloseApp() {
+        // A running app (looked up through the injected seam): open → wait → ⌘Q.
+        let spotifyRunning: (String) -> String? = { $0.lowercased() == "spotify" ? "Spotify" : nil }
+        let expected: [Action] = [.open("Spotify"), .wait(milliseconds: 300),
+                                  .key([KeyCombo(modifiers: [.command], key: "q")])]
+        XCTAssertEqual(InstantCommands.actions(for: "close Spotify", runningAppDisplayName: spotifyRunning), expected)
+        XCTAssertEqual(InstantCommands.actions(for: "quit Spotify", runningAppDisplayName: spotifyRunning), expected)
+        XCTAssertEqual(InstantCommands.actions(for: "exit Spotify", runningAppDisplayName: spotifyRunning), expected)
+        XCTAssertEqual(InstantCommands.actions(for: "please close Spotify", runningAppDisplayName: spotifyRunning), expected)
+    }
+
+    func testCloseAppRejectsBlockedWordsAndNonRunningApps() {
+        let spotifyRunning: (String) -> String? = { $0.lowercased() == "spotify" ? "Spotify" : nil }
+        for text in ["close the Spotify", "close my Spotify", "close settings", "close window"] {
+            XCTAssertNil(InstantCommands.actions(for: text, runningAppDisplayName: spotifyRunning), text)
+        }
+        // Not running: no instant actions (the model reports/handles it).
+        XCTAssertNil(InstantCommands.actions(for: "close Spotify", runningAppDisplayName: { _ in nil }))
+        XCTAssertNil(InstantCommands.actions(for: "quit NonExistentApp12345", runningAppDisplayName: { _ in nil }))
+        // "close tab" stays with the tab grammar, never the app path.
+        XCTAssertNil(InstantCommands.actions(for: "close tab", runningAppDisplayName: spotifyRunning))
+        XCTAssertEqual(InstantCommands.actions(for: "close tab", frontmostBundleID: "com.apple.Safari"),
+                       [.key([KeyCombo(modifiers: [.command], key: "w")])])
+    }
+
     func testRequestsThatNeedTheModel() {
         for text in ["open the settings", "open Safari and search for cats", "open my last email", "go to settings",
                      "open a new folder in Finder", "send an email to Sam", "open", "scroll to the bottom", "open file.txt in Notes",

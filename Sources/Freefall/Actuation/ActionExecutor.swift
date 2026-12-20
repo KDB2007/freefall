@@ -384,6 +384,12 @@ final class ActionExecutor: ActionExecuting {
                 throw ExecutorError.failed("unknown key " + unknown.map { "\"\($0)\"" }.joined(separator: ", "))
             }
             if let prompt = Self.guardedShortcutPrompt(for: combos) {
+                // App-scope guard: before destructive shortcuts (⌘Q/⌘W), verify frontmost app
+                // matches the target app. If the user asked to "close Spotify", we should be
+                // in Spotify before pressing ⌘Q. Mismatch ⇒ refuse and tell the model.
+                if let scopeRefusal = appScopeRefusal(for: combos) {
+                    throw ExecutorError.failed(scopeRefusal)
+                }
                 try await requireExactApproval(prompt, generation: gen)
             }
             await prepareKeyboard()
@@ -1203,6 +1209,23 @@ final class ActionExecutor: ActionExecuting {
             return shortcut.prompt.replacingOccurrences(of: "{app}", with: frontmost?.localizedName ?? "the app")
         }
         return nil
+    }
+
+    /// App-scope guard for ⌘Q: refuse when the app this batch opened is not the
+    /// frontmost app, so a predicted batch (`open "Spotify" → wait → key cmd+q`)
+    /// can never quit whatever happens to be in front instead.
+    private func appScopeRefusal(for combos: [KeyCombo]) -> String? {
+        // Only plain ⌘Q (quit the app) is scope-checked: its target is "the frontmost
+        // app", so a stale batch that opened X and then pressed ⌘Q while Y is frontmost
+        // would quit the wrong app. `openedAppPID` is the app this batch opened.
+        let isQuit = combos.contains { Set($0.modifiers) == [.command] && $0.key.lowercased() == "q" }
+        guard isQuit, let openedAppPID else { return nil }
+        let frontmost = NSWorkspace.shared.frontmostApplication
+        guard frontmost?.processIdentifier != openedAppPID else { return nil }
+        let openedName = NSWorkspace.shared.runningApplications
+            .first { $0.processIdentifier == openedAppPID }?.localizedName ?? "the opened app"
+        let frontName = frontmost?.localizedName ?? "another app"
+        return "⌘Q not sent: \(openedName) was opened but \(frontName) is in front. Look at the screen and try again."
     }
 }
 

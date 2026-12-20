@@ -1,3 +1,4 @@
+import AppKit
 import Foundation
 
 /// Requests simple enough to run without asking the model: "open Safari", "scroll down", "new tab".
@@ -18,7 +19,8 @@ public enum InstantCommands {
     ///     back first. Scrolls and `open` stay instant.
     ///   - lastScroll: The last instant scroll and when it ran, for "again" / "more".
     public static func actions(for instruction: String, frontmostBundleID: String? = nil, frontIsSelf: Bool = false,
-                               lastScroll: (at: Date, dy: Int)? = nil, now: Date = Date()) -> [Action]? {
+                               lastScroll: (at: Date, dy: Int)? = nil, now: Date = Date(),
+                               runningAppDisplayName: ((String) -> String?)? = nil) -> [Action]? {
         let text = normalized(instruction)
         guard !text.isEmpty, text.count <= 60 else { return nil }
         if frontIsSelf, globalShortcuts[text] != nil || tabShortcuts[text] != nil || browserShortcuts[text] != nil {
@@ -34,6 +36,7 @@ public enum InstantCommands {
         }
         if let repeated = repeatScroll(text, lastScroll: lastScroll, now: now) { return [repeated] }
         if let scroll = scroll(text) { return [scroll] }
+        if let close = closeApp(text, runningAppDisplayName: runningAppDisplayName) { return close }
         if let open = open(text, original: instruction) { return [open] }
         return nil
     }
@@ -108,6 +111,35 @@ public enum InstantCommands {
             }
         }
         return nil
+    }
+
+    /// "close Spotify", "quit Spotify" — only for a short, plain app name that is
+    /// actually running (otherwise the model handles it, e.g. to report it isn't open).
+    /// Returns open → wait → ⌘Q: the executor's `open` fronts the app and tracks it as
+    /// this batch's opened app, so the executor's app-scope guard verifies frontmost
+    /// before ⌘Q lands. "close tab/window" never reaches here (tab grammar above);
+    /// "close the settings" is blocked by the word list.
+    private static func closeApp(_ text: String, runningAppDisplayName: ((String) -> String?)?) -> [Action]? {
+        let verbs = ["close ", "quit ", "exit ", "kill "]
+        guard let verb = verbs.filter({ text.hasPrefix($0) }).max(by: { $0.count < $1.count }) else { return nil }
+        let target = String(text.dropFirst(verb.count)).trimmingCharacters(in: .whitespaces)
+        let words = target.split(separator: " ")
+        guard !target.isEmpty, words.count <= 3 else { return nil }
+        let blocked: Set<Substring> = ["the", "my", "a", "an", "this", "that", "it", "new", "and", "then", "in", "on",
+                                       "with", "for", "to", "from", "of", "all", "last", "latest", "first", "next",
+                                       "previous", "settings", "preferences", "file", "folder", "tab", "window", "email",
+                                       "message", "link", "page", "document"]
+        guard words.allSatisfy({ !blocked.contains($0) }),
+              target.allSatisfy({ $0.isLetter || $0.isNumber || $0 == " " || $0 == "-" || $0 == "." }) else { return nil }
+
+        let lookup = runningAppDisplayName ?? { name in
+            NSWorkspace.shared.runningApplications.first(where: {
+                $0.bundleIdentifier?.lowercased() == name || $0.localizedName?.lowercased() == name
+            })?.localizedName
+        }
+        guard let displayName = lookup(target) else { return nil }
+        return [.open(displayName), .wait(milliseconds: 300),
+                .key([KeyCombo(modifiers: [.command], key: "q")])]
     }
 
     /// "open Safari", "launch Notes", "switch to Slack", "go to github.com". Only a short name or address:
